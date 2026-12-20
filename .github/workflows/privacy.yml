@@ -1,0 +1,22 @@
+name: Private data checks
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check each outgoing commit without printing matches
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          TIP: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if [[ -z "$BASE" || "$BASE" == 0000000000000000000000000000000000000000 ]]; then
+            BASE=$(git merge-base origin/main "$TIP")
+            if [[ "$BASE" == "$TIP" ]]; then BASE=$(git rev-parse "$TIP^"); fi
+          fi
+          python3 -I scripts/scan_changes.py "$BASE" "$TIP"
