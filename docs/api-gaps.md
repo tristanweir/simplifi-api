@@ -141,6 +141,10 @@ sync coverage limits and preview sample limitations.
   incoming amount. Preview without mutating live rules before changing thresholds.
 - **Browser timeouts after a successful save:** read the exact record and relevant
   counterpart before considering another write. A timeout is not proof of failure.
+- **Amount-only correction on a downloaded credit:** the transaction editor
+  saved an unsigned amount as a debit. An explicit leading plus restored the
+  credit. Verify the signed amount by API before linking a transfer. The
+  scoped category API does not support amount-only corrections.
 - **Category-write boundaries:** unrecognized uncategorized classifications, split
   records, investments and linked transfers remain outside the ordinary category
   writer's contract. Payee/memo edits and relationship changes now have separate

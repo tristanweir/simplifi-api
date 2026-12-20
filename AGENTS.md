@@ -5,6 +5,11 @@ authorized writes. Prefer an encrypted local transaction snapshot for analysis;
 refresh selected originals before making changes. Use the existing scoped writers,
 encrypted backups, concurrency checks and read-back verification.
 
+Preserve the signed amount reported by the bank ledger in Simplifi. The only
+exception is an explicitly requested transaction split. The split amounts must
+sum to the original signed ledger amount. If Simplifi disagrees with the bank
+ledger, verify the original source before correcting the record to match it.
+
 Use browser integration only when the required operation is unsupported by the
 client or cannot be completed reliably through the available API. A missing
 client feature does not mean the underlying service has no API for it. Do not
