@@ -4,6 +4,7 @@ from datetime import date, datetime
 from decimal import InvalidOperation
 from pathlib import Path
 
+from simplifi.client import read_snapshot
 from simplifi.errors import SimplifiError, SimplifiHTTPError
 from simplifi.journal_store import JournalStore
 from simplifi.reconciliation import amount
@@ -18,7 +19,15 @@ from simplifi.reviews import (
     replace_encrypted,
     review_summary,
 )
+from simplifi.rolling import advance, window_start
 from simplifi.views.classify import transaction_date
+
+
+def _analysis_inputs(snapshot):
+    return (
+        {str(a["id"]): a.get("type") for a in snapshot.accounts},
+        {str(c["id"]): (c.get("name"), c.get("isDeleted")) for c in snapshot.categories},
+    )
 
 
 def _validate_transaction(transaction):
@@ -32,7 +41,7 @@ def _validate_transaction(transaction):
             raise SimplifiError("Sync contains an invalid transaction date or amount") from None
 
 
-def _analyzed(review):
+def _analyzed(review, *, selected=None):
     preferences = preferences_for(review)
     dispositions = {
         (d.finding_id, review.replacements.get(tid, tid)): d.action
@@ -46,16 +55,26 @@ def _analyzed(review):
     resolved.difference_update(
         tid for (_, tid), action in dispositions.items() if action == "unresolved"
     )
+    rolling = review.context.get("rolling", {})
+    resolved.update(rolling.get("reviewed_ids", []))
     findings = analyze(
-        review.current, existing=review.findings, preferences=preferences, resolved_ids=resolved
+        review.current,
+        existing=review.findings,
+        preferences=preferences,
+        resolved_ids=resolved,
+        selected_ids=selected,
+        merchant_categories=rolling.get("merchant_categories"),
+        number_floor=rolling.get("number_floor", 0),
     )
-    wire = review.to_wire()
-    wire["findings"] = [f.to_wire() for f in findings]
-    wire["context"]["analysis_at"] = now()
-    wire["history"].append(
-        {"kind": "analysis", "recorded_at": now(), "finding_count": len(findings)}
+    entry = {"kind": "analysis", "recorded_at": now(), "finding_count": len(findings)}
+    return Review.model_validate(
+        {
+            **vars(review),
+            "findings": findings,
+            "history": [*review.history, entry],
+            "context": {**review.context, "analysis_at": now()},
+        }
     )
-    return Review.model_validate(wire)
 
 
 def reanalyze_review(directory):
@@ -97,7 +116,9 @@ def set_review_preferences(directory, value):
     return {"saved": True, "live_changes": False, "reanalyze_required": True}
 
 
-def sync_review(client, directory, *, modified_after=None, full=False):
+def sync_review(client, directory, *, modified_after=None, full=False, days=None, calendar=False):
+    if calendar and days is not None:
+        raise SimplifiError("Choose days or calendar lookback, not both")
     if full and modified_after is not None:
         raise SimplifiError("Full sync and modified-after cannot be combined")
     if modified_after is not None:
@@ -113,6 +134,9 @@ def sync_review(client, directory, *, modified_after=None, full=False):
         review = load_review(directory)
         if client.dataset_id != review.current.dataset_id:
             raise SimplifiError("Dataset differs from review")
+        rolling = review.context.get("rolling")
+        if (days is not None or calendar) and rolling is None:
+            raise SimplifiError("Lookback applies only to a rolling review")
         cursor = review.context.get("sync_cursor")
         if cursor is None:
             # Older full syncs recorded their start before fetching any pages.
@@ -127,13 +151,33 @@ def sync_review(client, directory, *, modified_after=None, full=False):
         if modified_after is None and not full:
             modified_after = cursor
         started = now()
+        start, end = review.current.start, review.current.end
+        if rolling is not None:
+            if modified_after and modified_after != cursor:
+                raise SimplifiError("Use the saved rolling cursor or a full sync")
+            end = datetime.fromisoformat(started.replace("Z", "+00:00")).date()
+            if cursor:
+                saved = datetime.fromisoformat(cursor.replace("Z", "+00:00"))
+                if saved.tzinfo is None or saved > datetime.fromisoformat(
+                    started.replace("Z", "+00:00")
+                ):
+                    raise SimplifiError("Invalid or future rolling sync timestamp")
+            if end < review.current.end:
+                raise SimplifiError("Clock predates the working review")
+            lookback = days if calendar or days is not None else rolling["days"]
+            start = window_start(end, lookback)
+            # A long pause must never create a gap, even for a short lookback.
+            start = min(start, review.current.end)
+            if start < review.current.start:
+                modified_after = None
         cached = {str(t["id"]): t for t in review.current.transactions}
         # A delta is unbounded by date so moved records and tombstones can be observed.
-        rows = (
-            client.transactions(modified_after=modified_after)
+        params = (
+            {"modified_after": modified_after}
             if modified_after
-            else client.transactions(date_on_after=review.current.start.isoformat())
+            else {"date_on_after": start.isoformat()}
         )
+        rows, categories, accounts = read_snapshot(client, params)
         observed = {str(t["id"]): t for t in rows}
         if len(observed) != len(rows):
             raise SimplifiError("Duplicate transaction IDs in sync")
@@ -145,8 +189,9 @@ def sync_review(client, directory, *, modified_after=None, full=False):
                     "A previously replaced ID reappeared; investigate before syncing"
                 )
             day = transaction_date(t)
-            inside = (
-                day and review.current.start.isoformat() <= day <= review.current.end.isoformat()
+            inside = day and (
+                (rolling is not None and (modified_after or day >= start.isoformat()))
+                or start.isoformat() <= day <= end.isoformat()
             )
             if tid in cached:
                 results[tid] = t
@@ -174,10 +219,18 @@ def sync_review(client, directory, *, modified_after=None, full=False):
                         "transaction_id": tid,
                         "reason": "Record missing from snapshot and exact lookup; investigate without guessing replacement",
                     }
-        wire, changed = refreshed_wire(review, results, invalidated=issues.keys())
+        newly_missing = issues.keys()
+        if rolling is not None:
+            newly_missing = newly_missing - {
+                i["transaction_id"] for i in review.context.get("sync_issues", [])
+            }
+        wire, changed = refreshed_wire(review, results, invalidated=newly_missing)
+        wire["current"].update(start=start, end=end)
+        if rolling is not None and (calendar or days is not None):
+            wire["context"]["rolling"]["days"] = days
         wire["current"]["transactions"].extend(added.values())
-        wire["current"]["categories"] = client.categories()
-        wire["current"]["accounts"] = client.accounts()
+        wire["current"]["categories"] = categories
+        wire["current"]["accounts"] = accounts
         wire["current"]["downloaded_at"] = started
         first_seen = wire["context"].setdefault("added_originals", {})
         original_ids = {str(t["id"]) for t in review.original.transactions}
@@ -206,9 +259,35 @@ def sync_review(client, directory, *, modified_after=None, full=False):
                 "issues": list(issues.values()),
             }
         )
-        updated = _analyzed(Review.model_validate(wire))
+        updated = Review.model_validate(wire)
+        selected = None
+        if rolling is not None:
+            due = {
+                tid
+                for tid, t in cached.items()
+                if review.current.end.isoformat() < (transaction_date(t) or "") <= end.isoformat()
+            }
+            selected = (set(added) | set(changed) | due) - issues.keys()
+            advance(updated, directory, start, end, selected)
+            # Balance changes are common and do not affect classification.
+            if _analysis_inputs(updated.current) != _analysis_inputs(review.current):
+                selected = {
+                    str(t["id"])
+                    for t in updated.current.transactions
+                    if start.isoformat() <= (transaction_date(t) or "") <= end.isoformat()
+                } | selected
+                selected -= issues.keys()
+        if selected is None or selected:
+            updated = _analyzed(updated, selected=selected)
+        else:
+            updated = Review.model_validate(vars(updated))
         replace_encrypted(Path(directory) / "review.dpapi", updated.to_wire())
     return {
+        **(
+            {"analyzed_candidates": len(selected) if selected is not None else "full"}
+            if rolling is not None
+            else {}
+        ),
         "added": len(added),
         "changed": len(changed),
         "missing": len(issues),

@@ -23,6 +23,7 @@ from simplifi.review_management import (
     show_finding,
     unresolved_findings,
 )
+from simplifi.review_metrics import timings
 from simplifi.review_preferences import preferences_for
 from simplifi.review_sync import reanalyze_review, set_review_preferences, sync_review
 from simplifi.reviews import (
@@ -34,6 +35,7 @@ from simplifi.reviews import (
     review_summary,
     review_task,
 )
+from simplifi.rolling import start_rolling
 from simplifi.transaction_plans import (
     execute_transaction_plan,
     import_transaction_receipt,
@@ -45,13 +47,21 @@ from simplifi.transaction_plans import (
 from simplifi.transaction_rules import load_encrypted
 
 
-@review_task()
+@review_task(_cli=True)
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Encrypted Simplifi transaction reviews")
     parser.add_argument("--dataset-id")
+    parser.add_argument(
+        "--timings", action="store_true", help="Print aggregate timing data to stderr"
+    )
     commands = parser.add_subparsers(dest="command", required=True)
     review_args = argparse.ArgumentParser(add_help=False)
     review_args.add_argument("--review", type=Path, required=True)
+    rolling = commands.add_parser("rolling-init", parents=[review_args])
+    rolling.add_argument("--source", action="append", required=True, type=Path)
+    rolling.add_argument(
+        "--days", type=int, help="Override the current and previous calendar month default"
+    )
     download = commands.add_parser("download", parents=[review_args])
     download.add_argument("--start", type=date.fromisoformat, required=True)
     download.add_argument("--end", type=date.fromisoformat, required=True)
@@ -67,6 +77,13 @@ def main(argv=None):
     pref.add_argument("--stdin", action="store_true", required=True)
     commands.add_parser("analyze", parents=[review_args])
     sync = commands.add_parser("sync", parents=[review_args])
+    lookback = sync.add_mutually_exclusive_group()
+    lookback.add_argument(
+        "--days", type=int, help="Change the rolling lookback and backfill if needed"
+    )
+    lookback.add_argument(
+        "--calendar", action="store_true", help="Restore the current and previous month default"
+    )
     mode = sync.add_mutually_exclusive_group()
     mode.add_argument("--full", action="store_true", help="Reconcile the whole review date range")
     mode.add_argument(
@@ -89,7 +106,8 @@ def main(argv=None):
     rel_execute.add_argument("--journal", type=Path, required=True)
     show = commands.add_parser("show", parents=[review_args])
     show.add_argument("--number", type=int, required=True)
-    commands.add_parser("unresolved", parents=[review_args])
+    pending = commands.add_parser("unresolved", parents=[review_args])
+    pending.add_argument("--include-archived", action="store_true")
     refresh = commands.add_parser("refresh", parents=[review_args])
     refresh.add_argument("--transaction-id", action="append", required=True)
     for name in ("confirm", "evidence"):
@@ -142,8 +160,18 @@ def main(argv=None):
             cmd.add_argument("--destination", type=Path, required=True)
             cmd.add_argument("--confirm", required=True)
     args = parser.parse_args(argv)
+    with timings() as stats:
+        result = _run(args, parser)
+    if args.timings:
+        print(json.dumps(dict(stats)), file=sys.stderr)
+    print(json.dumps(result, indent=2))
+
+
+def _run(args, parser):
     try:
-        if args.command == "import-preview":
+        if args.command == "rolling-init":
+            result = start_rolling(args.review, args.source, days=args.days)
+        elif args.command == "import-preview":
             result = build_legacy_import(args.source, start=args.start, end=args.end)[1]
         elif args.command == "import-legacy":
             result = import_legacy_review(
@@ -176,6 +204,13 @@ def main(argv=None):
             result = show_finding(args.review, args.number)
         elif args.command == "unresolved":
             result = unresolved_findings(args.review)
+            if args.include_archived:
+                rolling = load_review(args.review).context.get("rolling", {})
+                result = {
+                    "active": result,
+                    "archived": rolling.get("backlog", []),
+                    "sources": rolling.get("archives", []),
+                }
         elif args.command == "confirm":
             result = confirm_records(
                 args.review,
@@ -255,7 +290,12 @@ def main(argv=None):
                 result = refresh_transactions(client, args.review, args.transaction_id)
             elif args.command == "sync":
                 result = sync_review(
-                    client, args.review, modified_after=args.modified_after, full=args.full
+                    client,
+                    args.review,
+                    modified_after=args.modified_after,
+                    full=args.full,
+                    days=args.days,
+                    calendar=args.calendar,
                 )
             elif args.command == "receipt-import":
                 result = import_transaction_receipt(
@@ -273,7 +313,7 @@ def main(argv=None):
                     journal_dir=args.journal,
                     review_dir=args.review,
                 )
-        print(json.dumps(result, indent=2))
+        return result
     except SimplifiError as error:
         parser.exit(1, str(error) + ". No automatic write retry.\n")
     except (OSError, ValueError, TypeError, KeyError):

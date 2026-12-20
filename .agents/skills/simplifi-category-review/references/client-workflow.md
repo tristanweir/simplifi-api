@@ -4,6 +4,14 @@ Locate the checkout containing `pyproject.toml`, `src/simplifi/review_cli.py`, a
 
 ## Start or resume
 
+For routine reviews, prefer the existing encrypted rolling review under
+`.local/transaction-review-rolling` when present. Inspect its summary before
+syncing. A normal `simplifi-review --timings sync --review .local/transaction-review-rolling`
+follows the saved cursor and adapts to gaps. Use the fixed archives for historical
+reports and older matching evidence. Check `unresolved --include-archived` for
+source references. An archive entry is not a fresh category recommendation.
+Use the original review and journal for any unfinished operation.
+
 For an existing review, inspect `summary` and `inventory`, then use `simplifi.reviews.load_review` for transaction evidence and context. Inventory lists findings, categories, and decisions, not complete transactions. Use the canonical directory rather than a legacy import source. Offline legacy import requires a preview digest and separate destination; it performs no live writes.
 
 For a new review, substitute the requested dates and private directory:

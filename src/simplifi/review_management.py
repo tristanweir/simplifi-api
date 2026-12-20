@@ -3,6 +3,7 @@
 from pathlib import Path
 from uuid import uuid4
 
+from simplifi.client import read_transactions
 from simplifi.errors import SimplifiError
 from simplifi.journal_store import JournalStore
 from simplifi.review_models import Review
@@ -135,7 +136,8 @@ def refresh_transactions(client, directory, transaction_ids):
         mapped = {review.replacements.get(i, i) for i in transaction_ids}
         if not mapped <= cached.keys():
             raise SimplifiError("Unknown transaction selection")
-        results = {tid: client.transaction(tid) for tid in sorted(mapped)}
+        ids = sorted(mapped)
+        results = dict(zip(ids, read_transactions(client, ids), strict=True))
         if any(str(t.get("id")) != tid for tid, t in results.items()):
             raise SimplifiError("Refresh returned a different transaction ID")
         wire, changed = refreshed_wire(review, results)
@@ -166,6 +168,9 @@ def refreshed_wire(review, results, *, invalidated=()):
             if review.replacements.get(expense, expense) in changed_evidence
         )
     wire = review.to_wire()
+    if "rolling" in wire["context"]:
+        policy = wire["context"]["rolling"]
+        policy["reviewed_ids"] = sorted(set(policy["reviewed_ids"]) - affected)
     wire["current"]["transactions"] = [
         results.get(str(t["id"]), t) for t in review.current.transactions
     ]

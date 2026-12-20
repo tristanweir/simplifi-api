@@ -147,8 +147,9 @@ class Review(StrictModel):
         current = {str(t["id"]) for t in self.current.transactions}
         if any(a not in originals or b not in current for a, b in self.replacements.items()):
             raise ValueError("Replacement requires original and current evidence")
+        known = originals | current
         for f in self.findings:
-            if not set(f.transaction_ids) <= originals | current:
+            if not set(f.transaction_ids) <= known:
                 raise ValueError("Finding references missing evidence")
         for d in self.decisions:
             if d.finding_id not in findings or not set(d.transaction_ids) <= set(

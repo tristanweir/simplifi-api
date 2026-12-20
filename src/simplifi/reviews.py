@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from simplifi.errors import SimplifiError
 from simplifi.journal_store import JournalStore
+from simplifi.review_metrics import measure
 from simplifi.review_models import Decision, Finding, Review, Snapshot
 from simplifi.transaction_rules import digest, load_encrypted, save_encrypted
 from simplifi.views.classify import transaction_date, transaction_payee
@@ -27,9 +28,10 @@ _task_reviews = ContextVar("task_reviews", default=None)
 
 
 @contextmanager
-def review_task():
+def review_task(*, _cli=False):
     """Reuse validated disk reads within one CLI invocation or library workflow."""
-    token = _task_reviews.set({})
+    # CLI handlers treat cached inputs as read-only. Library callers receive isolated copies.
+    token = _task_reviews.set(({}, _cli))
     try:
         yield
     finally:
@@ -44,25 +46,32 @@ def _file_versions(directory):
     return tuple(versions)
 
 
+@measure("load")
 def load_review(directory):
-    cache = _task_reviews.get()
+    cache, shared = _task_reviews.get() or (None, False)
     directory = Path(directory).resolve()
     if cache is not None:
         version = _file_versions(directory)
         entry = cache.get(directory)
         if entry and entry[0] == version:
-            return entry[1].model_copy(deep=True)
+            with measure("cache_hit"):
+                return entry[1] if shared else entry[1].model_copy(deep=True)
     try:
-        review = Review.model_validate(load_encrypted(Path(directory) / "review.dpapi"))
-        if load_encrypted(Path(directory) / "original.dpapi") != review.original.to_wire():
+        with measure("decrypt_parse"):
+            wire = load_encrypted(directory / "review.dpapi")
+            original = load_encrypted(directory / "original.dpapi")
+        with measure("validate"):
+            review = Review.model_validate(wire)
+        if original != review.original.to_wire():
             raise SimplifiError("Immutable original differs from review")
         if cache is not None and version == _file_versions(directory):
-            cache[directory] = (version, review.model_copy(deep=True))
+            cache[directory] = (version, review if shared else review.model_copy(deep=True))
         return review
     except (ValueError, KeyError, TypeError):
         raise SimplifiError("Invalid encrypted review; details suppressed") from None
 
 
+@measure("persist")
 def replace_encrypted(path, value):
     """Write a complete encrypted file before replacing the previous projection."""
     path = Path(path)
@@ -231,7 +240,17 @@ def reimbursement_candidates(
     }
 
 
-def analyze(snapshot, *, existing=(), preferences=None, resolved_ids=()):
+@measure("analysis")
+def analyze(
+    snapshot,
+    *,
+    existing=(),
+    preferences=None,
+    resolved_ids=(),
+    selected_ids=None,
+    merchant_categories=None,
+    number_floor=0,
+):
     """Candidates only, retaining prior IDs, numbers, evidence, and group members."""
     from simplifi.reconciliation import investment_activity
     from simplifi.review_preferences import ReviewPreferences, normalize
@@ -239,6 +258,11 @@ def analyze(snapshot, *, existing=(), preferences=None, resolved_ids=()):
     preferences = preferences or ReviewPreferences()
     accounts = {str(a["id"]): a for a in snapshot.accounts}
     payee_aliases = {normalize(k): normalize(v) for k, v in preferences.payee_aliases.items()}
+    categories = {
+        str(c["id"]): c["name"]
+        for c in snapshot.categories
+        if c.get("name") and not c.get("isDeleted") and not c.get("isNotUserAssignable")
+    }
     groups = defaultdict(list)
     for t in snapshot.transactions:
         day = transaction_date(t)
@@ -246,19 +270,28 @@ def analyze(snapshot, *, existing=(), preferences=None, resolved_ids=()):
             ordinary(t)
             and not investment_activity(t, accounts)
             and day
-            and snapshot.start.isoformat() <= day <= snapshot.end.isoformat()
+            and (
+                snapshot.start.isoformat() <= day <= snapshot.end.isoformat()
+                or (
+                    selected_ids is not None
+                    and str(t["id"]) in selected_ids
+                    and day <= snapshot.end.isoformat()
+                )
+            )
         ):
             owner = preferences.account_owners.get(str(t.get("accountId")))
             payee = normalize(transaction_payee(t))
             groups[(owner or "", payee_aliases.get(payee, payee))].append(t)
     findings = list(existing)
     indexes = {f.id: i for i, f in enumerate(findings)}
-    number = max((f.number for f in findings), default=0)
+    number = max(number_floor, max((f.number for f in findings), default=0))
     aliases = {
         normalize(k): [normalize(v) for v in values]
         for k, values in preferences.statement_aliases.items()
     }
     for (owner, payee), rows in sorted(groups.items()):
+        if selected_ids is not None and not any(str(t["id"]) in selected_ids for t in rows):
+            continue
         candidates = []
         applicable = {
             str(t["id"]): [c for c in preferences.conventions if c.matches_scope(t)] for t in rows
@@ -268,6 +301,36 @@ def analyze(snapshot, *, existing=(), preferences=None, resolved_ids=()):
             for t in rows
             if applicable[str(t["id"])] and all(c.accepts(t) for c in applicable[str(t["id"])])
         }
+        if merchant_categories is not None:
+            unassigned = [t for t in rows if t["coa"]["type"] == "UNCATEGORIZED"]
+            if unassigned:
+                candidates.append(
+                    (
+                        "uncategorized",
+                        unassigned,
+                        "No category assigned",
+                        "Review this payment or receipt before assigning a category.",
+                    )
+                )
+            for t in rows:
+                tid = str(t["id"])
+                if applicable[tid]:
+                    continue
+                key = digest([str(t.get("accountId")), normalize(transaction_payee(t))])
+                known = merchant_categories.get(key, [])
+                if (
+                    len(known) == 1
+                    and known[0] in categories
+                    and str(t["coa"].get("id")) != known[0]
+                ):
+                    candidates.append(
+                        (
+                            "history-" + key,
+                            [t],
+                            "Category differs from confirmed history",
+                            "Previously confirmed for this account and payee. Check this purchase individually.",
+                        )
+                    )
         if len({digest(t.get("coa")) for t in rows}) > 1:
             candidates.append(
                 (
@@ -311,7 +374,12 @@ def analyze(snapshot, *, existing=(), preferences=None, resolved_ids=()):
             )
         for kind, selected, title, rationale in candidates:
             fid = digest([snapshot.dataset_id, kind, payee] + ([owner] if owner else []))
-            ids = [str(t["id"]) for t in selected if str(t["id"]) not in resolved_ids]
+            ids = [
+                str(t["id"])
+                for t in selected
+                if str(t["id"]) not in resolved_ids
+                and (selected_ids is None or str(t["id"]) in selected_ids)
+            ]
             if not ids:
                 continue
             if fid in indexes:
@@ -334,6 +402,17 @@ def analyze(snapshot, *, existing=(), preferences=None, resolved_ids=()):
                     "reference_transaction_ids": [str(t["id"]) for t in rows],
                 },
             )
+            if kind.startswith("history-"):
+                category_id = merchant_categories[kind.removeprefix("history-")][0]
+                finding = finding.model_copy(
+                    update={
+                        "evidence": {
+                            **finding.evidence,
+                            "category_id": category_id,
+                        },
+                        "proposed": categories[category_id],
+                    }
+                )
             indexes[fid] = len(findings)
             findings.append(finding)
     return findings
@@ -399,7 +478,23 @@ def review_summary(review):
         for tid in f.transaction_ids
     )
     outcomes = Counter(execution_outcomes(review).values())
+    rolling = review.context.get("rolling")
     return {
+        **(
+            {
+                "rolling": {
+                    "start": review.current.start.isoformat(),
+                    "end": review.current.end.isoformat(),
+                    "lookback_days": rolling["days"],
+                    "archived_entries": len(rolling["backlog"]),
+                    "merchant_hints": sum(
+                        len(v) == 1 for v in rolling["merchant_categories"].values()
+                    ),
+                }
+            }
+            if rolling
+            else {}
+        ),
         "findings": len(review.findings),
         "transactions": len(review.current.transactions),
         "changed": outcomes["changed"],

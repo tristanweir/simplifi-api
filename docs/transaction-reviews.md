@@ -5,7 +5,60 @@ Use `simplifi-review` (or `python -m simplifi.review_cli`) after browser login.
 plans link/unlink transfers or unlink a recurring association. Rule creation uses
 the separate rules CLI. Planning and inspection do not change live account data.
 
-## Start a review
+## Rolling reviews
+
+Use a rolling directory for routine reviews. Keep fixed reviews for historical
+reporting, archived evidence and any outstanding execution journals. The offline
+handoff reads one or more non-overlapping fixed periods in one dataset and writes
+a new, independent encrypted review. Keep the originals. Never resume an archived
+plan against the new directory.
+
+```powershell
+simplifi-review rolling-init --source .local/previous --source .local/current --review .local/transaction-review-rolling
+simplifi-review summary --review .local/transaction-review-rolling
+simplifi-review --timings sync --review .local/transaction-review-rolling
+simplifi-review unresolved --review .local/transaction-review-rolling --include-archived
+```
+
+Initialization requires no credentials. The end date reflects the latest covered
+snapshot. Run sync to fetch newer data. By default the window includes the current
+and preceding calendar month, using UTC dates. A longer gap extends the window
+back to the last covered date for the catch-up sync. Set a persistent lookback
+with `--days 35` at initialization or sync. Restore the default with
+`sync --calendar`. Widening triggers a date-based backfill. Omit manual cursor
+overrides for rolling sync. Periodic `sync --full` still checks for missing rows.
+Nothing runs in the background.
+
+The new directory keeps preferences, account context, accepted reimbursement
+offsets, explicit deferrals, pending decisions as unresolved notes, and blocked
+evidence. Automatic flags outside the window without a decision remain indexed
+by source review ID, original finding number and transaction ID. The optional
+archived list is a handoff index. Inspect original evidence with `show` in its
+source directory. Numbers from the newest review are preserved, and older active
+findings get unique numbers with their original reference in evidence. Counts
+refer to finding entries and may overlap.
+
+Only new, changed and newly due rows are checked against active peer transactions
+during a normal delta. Classification metadata changes can trigger a broader
+scan. Use `analyze` after changing preferences. Exact account and normalized payee
+matches with a single confirmed category can suggest a category. Explicit
+conventions take precedence. Suggestions never authorize updates or new rules.
+Check older archives for context on transfers and reimbursements near a boundary.
+
+The rolling original holds immutable snapshot metadata. Retained transaction
+originals are stored as first-seen evidence alongside the active state.
+Open findings, pending bank records, referenced offsets and blocked evidence
+stay available across rotations. Before pruning, the client writes and verifies
+an encrypted recovery snapshot under `retired/`. Keep these and the journal
+directories private. Archive snapshots use a short filename and a full digest
+in the retirement history. A failed sync does not advance the saved cursor.
+
+Use the global `--timings` flag before a command for aggregate elapsed times and
+counts on stderr. Timers can overlap. API timings measure read requests, including
+any authentication retry. Scoped writes remain sequential. Independent reads can
+use up to four workers with separate sessions and coordinated refresh.
+
+## Start a fixed review
 
 ```powershell
 simplifi-review download --review .local/review --start 2026-01-01 --end 2026-12-31
@@ -78,7 +131,10 @@ Amounts and signs are preserved, with the same pending-record normalization chec
 as the single-category writer.
 
 The executor checks the whole batch, saves originals and dispatch intent, and
-rechecks each record before its one-use write. Writes never retry automatically.
+rechecks each record before its one-use write. It verifies each response by reading
+the record back, then reconciles the entire batch at completion or resume. An
+external edit to an earlier verified row can therefore be detected after later
+writes have occurred. Writes never retry automatically.
 Resume the same command after interruption: reads reconcile a dispatched result.
 If success cannot be proved, execution stops—even if a crash occurred before the
 request was sent. Retain the journal and resolve that outcome before replanning.
