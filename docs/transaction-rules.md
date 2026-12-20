@@ -90,7 +90,73 @@ Keep the plan and journal. `create-review` and `status` work offline. Existing u
 and delete plan formats are unchanged. See [write contracts](write-contracts.md)
 for frontend evidence and the lack of live backend validation during development.
 
-Single deletions use the same implementation:
+### Create multiple rules together
+
+Use a JSON array of editable field objects for one shared, encrypted batch.
+Keep the array in an encrypted `.dpapi` file supplied via `--changes` or pass it
+through stdin. This example uses synthetic categories and merchants.
+
+```powershell
+@'
+[
+  {"payeeSourceCondition":{"payeeType":"STATEMENT","payeeMatchingCriteria":[
+    {"payeeMatchingOperator":"EQUALS","payeeName":"Sample Cafe"}]},
+   "coaTargetCondition":{"type":"CATEGORY","id":"dining-category"}},
+  {"payeeSourceCondition":{"payeeType":"STATEMENT","payeeMatchingCriteria":[
+    {"payeeMatchingOperator":"EQUALS","payeeName":"Sample Books"}]},
+   "coaTargetCondition":{"type":"CATEGORY","id":"books-category"}}
+]
+'@ | simplifi-rules create-plan --stdin --plan .local/batch.dpapi
+simplifi-rules create-review --plan .local/batch.dpapi
+simplifi-rules create-execute --plan .local/batch.dpapi --confirm <reviewed-digest> --journal .local/batch-run
+simplifi-rules status --journal .local/batch-run
+```
+
+Add `--strict` to **create-plan** to require a full register comparison after
+every creation. The verification mode, ordered payloads, stable client IDs,
+previews, dataset, account IDs, category definitions, transaction snapshot and
+rule baseline all contribute to the confirmation digest. Changing the mode
+requires a new plan and approval. A single object without `--strict` retains the
+original single-rule format and checks.
+
+In Python, call `prepare_rule_batch(client, changes, plan_path=path, strict=False)`
+or pass the list to `prepare_rule_creation`. Use `inspect_rule_creation` and
+`execute_rule_creation` for both formats.
+
+| Verification | Full register reads for N rules | Six rules |
+| --- | ---: | ---: |
+| Incremental (default) | Initial snapshot and final audit | 2 |
+| Strict | Initial snapshot and one audit per rule | 7 |
+
+These are register scans across preparation and uninterrupted execution.
+Pagination, rule reads, previews and delta requests are additional. The default
+client fetches independent snapshot data and previews in parallel, with at most
+four workers. Writes run one at a time.
+
+Planning rejects duplicate conditions, detected payee and account overlaps,
+and shared historical or preview matches. Local matching cannot prove every
+backend predicate or future match. Inspect all previews before approving.
+Execution checks every pending preview before starting and rechecks later
+previews before their writes. Each POST is future-only and has an individual
+encrypted backup and dispatch checkpoint. Read-back must establish one exact
+insertion and only its permitted reciprocal neighbor changes.
+
+Incremental checks use a fixed modification cursor starting two minutes before
+the snapshot, without a transaction-date filter. Changed, added, deleted or
+ambiguous rows stop the batch. A delayed or omitted change can escape the delta
+until a full audit. The last step stays dispatched until the full register and
+rule read-back agree. Strict mode checks the register after each POST, including
+the last. Neither mode locks Simplifi against concurrent edits.
+
+On interruption, use the same plan, digest and journal. Recovery performs an
+extra full audit for previously dispatched work, reconstructs verified
+insertions, and reconciles an uncertain request through reads. A discrepancy
+stops execution. Earlier successful creations remain in place. Never start a
+new journal to retry an uncertain operation.
+
+### Single-rule deletion
+
+Use the existing change-plan commands for a single deletion.
 
 ```powershell
 .\.venv\Scripts\python.exe -m simplifi.rules_cli plan --delete-rule-id obsolete-rule-id --plan .local/delete.dpapi
@@ -142,8 +208,8 @@ This is a sequential, partially resumable workflow, **not an atomic transaction*
 earlier verified changes remain if a later step stops. There is no automatic rollback.
 Read checks are not server locks, so concurrent edits can still race with a write.
 Matching read-back after an interrupted request establishes the desired current
-state, not which writer produced it. Verification checks rule state; it does not
-snapshot all historical transactions or claim historical reconciliation.
+state, not which writer produced it. Update and deletion plans verify rule state without a historical register audit.
+Creation plans also check the transaction register.
 
 DPAPI state is tied to the current Windows identity/machine. On another computer,
 sign in there and prepare fresh plans; copying encrypted tokens/journals is not a

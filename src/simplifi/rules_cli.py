@@ -45,10 +45,17 @@ def main(argv=None):
     probe.add_argument("--encrypted-output", type=Path, required=True)
     report = commands.add_parser("amount-report")
     report.add_argument("--report", type=Path, required=True)
-    create = commands.add_parser("create-plan", help="Preview a future-only rule creation")
+    create = commands.add_parser(
+        "create-plan", help="Preview one future-only rule or a batch of rules"
+    )
     source = create.add_mutually_exclusive_group(required=True)
     source.add_argument("--stdin", action="store_true")
     source.add_argument("--changes", type=Path, help="Encrypted .dpapi editable fields")
+    create.add_argument(
+        "--strict",
+        action="store_true",
+        help="Bind a full register audit after each creation into the plan",
+    )
     create.add_argument("--plan", type=Path, required=True)
     create_review = commands.add_parser("create-review")
     create_review.add_argument("--plan", type=Path, required=True)
@@ -136,7 +143,12 @@ def main(argv=None):
                 changes = load_encrypted(args.changes)
             else:
                 raise SimplifiError("Creation input requires encrypted .dpapi or stdin")
-            print(json.dumps(prepare_rule_creation(client, changes, plan_path=args.plan), indent=2))
+            print(
+                json.dumps(
+                    prepare_rule_creation(client, changes, plan_path=args.plan, strict=args.strict),
+                    indent=2,
+                )
+            )
         elif args.command == "create-execute":
             print(
                 json.dumps(

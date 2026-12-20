@@ -51,7 +51,12 @@ Rule creation requires exactly one added rule matching the stable client ID and
 all selected conditions/actions. If the service drops the client ID, recovery is
 blocked rather than guessing from a same-looking rule. Existing rule changes are
 rejected except for the reciprocal ordering pointers of a validated insertion.
-Transaction snapshots must remain unchanged before and after future-only creation.
+Batch creation shares one encrypted transaction baseline. The default mode
+checks the modification feed between writes and audits the complete register
+before acknowledging the final operation. Strict mode audits the full register
+after each write. Recovery after a dispatch also requires a full audit.
+Delayed changes can remain undetected until that comparison. See the
+[batch workflow](transaction-rules.md#create-multiple-rules-together).
 
 These additional snapshot comparisons are intentionally conservative. Concurrent
 sync or website edits can block reconciliation even when the requested operation

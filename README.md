@@ -135,8 +135,10 @@ encrypted plans/backups, explicit confirmation, and scoped rule updates/deletion
 read-back verification, and safe resume without replaying uncertain writes. CLI
 commands include `inspect`, `plan`, `review`, `execute`, `delete`, and `status`.
 `simplifi.rule_creation` provides separate future-only creation plans through
-`create-plan`, `create-review`, and `create-execute`, with duplicate detection and
-read-based recovery before any retry.
+`create-plan`, `create-review`, and `create-execute`. Pass an array for a
+[batch](docs/transaction-rules.md#create-multiple-rules-together) with incremental
+checks and a final full audit. Add `--strict` at planning time for a full audit
+after every creation.
 The older single-update workflow retains separately authorized historical application.
 See [transaction-rule workflow](docs/transaction-rules.md) for API
 field names, CLI commands, preview coverage, and backfill limitations.

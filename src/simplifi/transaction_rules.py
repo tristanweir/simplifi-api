@@ -9,6 +9,7 @@ import math
 import os
 import re
 from pathlib import Path
+from threading import Lock
 
 import requests
 
@@ -218,11 +219,17 @@ class RuleRequestSession(SecureSession):
             raise SimplifiError("Unexpected rule response; details suppressed") from None
 
 
+_auth_lock = Lock()
+
+
 def _request(client, method, path, payload):
     if not client.dataset_id:
         raise SimplifiError("Resolve a dataset before accessing rules")
+    # Concurrent read-only previews use isolated sessions, but share token rotation.
+    with _auth_lock:
+        token = client.auth.ensure_access_token()
     headers = {
-        "Authorization": f"Bearer {client.auth.ensure_access_token()}",
+        "Authorization": f"Bearer {token}",
         "Qcs-Dataset-Id": client.dataset_id,
         "app-client-id": CLIENT_ID,
         "app-release": APP_RELEASE,
