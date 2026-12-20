@@ -7,10 +7,11 @@ from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 import requests
-from simplifi.secure_session import SecureSession
 
 from simplifi.constants import APP_BUILD, APP_RELEASE, BASE_URL, CLIENT_ID, DEFAULT_PAGE_LIMIT
 from simplifi.errors import ReadOnlyViolation, SimplifiHTTPError
+from simplifi.review_metrics import measure
+from simplifi.secure_session import SecureSession
 
 logger = logging.getLogger("simplifi.http")
 
@@ -46,6 +47,7 @@ class HttpClient:
     def set_dataset_id(self, dataset_id: str) -> None:
         self.dataset_id = dataset_id
 
+    @measure("api")
     def request(
         self,
         method: str,
@@ -93,10 +95,16 @@ class HttpClient:
         )
         if response.status_code == 401 and self._refresh_access_token:
             headers["Authorization"] = f"Bearer {self._refresh_access_token()}"
-            response = self.session.request(
-                method_u, url, headers=headers, params=params, json=json,
-                timeout=self.timeout, allow_redirects=False,
-            )
+            with measure("api_retry"):
+                response = self.session.request(
+                    method_u,
+                    url,
+                    headers=headers,
+                    params=params,
+                    json=json,
+                    timeout=self.timeout,
+                    allow_redirects=False,
+                )
         if 300 <= response.status_code < 400:
             raise SimplifiHTTPError(response.status_code, "Quicken API", "Redirect blocked")
         if response.status_code >= 400:
@@ -129,13 +137,12 @@ class HttpClient:
             if next_link in seen:
                 raise SimplifiHTTPError(0, "Quicken API", "Pagination loop detected")
             seen.add(next_link)
-            if first:
-                payload = self.get(
-                    next_link, params=query, require_dataset=require_dataset
-                )
-                first = False
-            else:
-                payload = self.get(next_link, require_dataset=require_dataset)
+            with measure("page"):
+                if first:
+                    payload = self.get(next_link, params=query, require_dataset=require_dataset)
+                    first = False
+                else:
+                    payload = self.get(next_link, require_dataset=require_dataset)
             if payload is None:
                 break
             if isinstance(payload, list):

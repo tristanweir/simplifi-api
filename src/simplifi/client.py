@@ -4,19 +4,41 @@ from __future__ import annotations
 
 import logging
 import os
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from threading import Lock, local
 from typing import Any
 
 import requests
-from simplifi.secure_session import SecureSession
 
 from simplifi.auth import AuthSession
 from simplifi.constants import BASE_URL, DEFAULT_PAGE_LIMIT
 from simplifi.http import HttpClient
 from simplifi.resources import Resources
+from simplifi.secure_session import SecureSession
 from simplifi.token_store import TokenStore
 from simplifi.views import Views
 
 logger = logging.getLogger("simplifi")
+
+
+def read_snapshot(client, params):
+    """Fetch independent resource families in parallel, following each page in order."""
+    jobs = [
+        lambda api: api.transactions(**params),
+        lambda api: api.categories(),
+        lambda api: api.accounts(),
+    ]
+    if type(client) is Client and client._parallel_reads:
+        return client._parallel(jobs)
+    return [job(client) for job in jobs]
+
+
+def read_transactions(client, ids):
+    """Ordered reads with a serial fallback for other client implementations."""
+    if type(client) is Client and client._parallel_reads and len(ids) > 1:
+        return client._parallel([lambda api, tid=tid: api.transaction(tid) for tid in ids])
+    return [client.transaction(tid) for tid in ids]
 
 
 class Client:
@@ -31,6 +53,7 @@ class Client:
         base_url: str = BASE_URL,
         threat_metrix_session_id: str | None = None,
     ) -> None:
+        self._parallel_reads = session is None
         self.session = session or SecureSession()
         self.auth = AuthSession(
             session=self.session,
@@ -116,6 +139,58 @@ class Client:
         return self.resources.transactions(
             limit=limit, date_on_after=date_on_after, modified_after=modified_after
         )
+
+    def _parallel(self, jobs):
+        """Bounded read-only transport. No session crosses worker threads."""
+        worker = local()
+        sessions = []
+        lock = Lock()
+        token = self.auth.ensure_access_token()
+        refreshed = False
+
+        def access():
+            with lock:
+                worker.sent = self.auth.ensure_access_token()
+                return worker.sent
+
+        def refresh():
+            # Multiple 401s on one expired token must rotate it exactly once.
+            nonlocal token, refreshed
+            with lock:
+                if not refreshed and worker.sent == token:
+                    refreshed = True
+                    token = self.auth.refresh_access_token()
+                return self.auth.ensure_access_token()
+
+        def read(job):
+            if not hasattr(worker, "api"):
+                session = SecureSession()
+                with lock:
+                    sessions.append(session)
+                worker.api = Resources(
+                    HttpClient(
+                        session=session,
+                        base_url=self.http.base_url,
+                        dataset_id=self.dataset_id,
+                        get_access_token=access,
+                        refresh_access_token=refresh,
+                        timeout=self.http.timeout,
+                    )
+                )
+            return job(worker.api)
+
+        try:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                tasks = [pool.submit(copy_context().run, read, job) for job in jobs]
+                try:
+                    return [task.result() for task in tasks]
+                except Exception:
+                    for task in tasks:
+                        task.cancel()
+                    raise
+        finally:
+            for session in sessions:
+                session.close()
 
     def transaction(self, transaction_id: str) -> dict[str, Any]:
         return self.resources.transaction(transaction_id)

@@ -14,6 +14,7 @@ from simplifi.category_update import (
     update_transfer_classification,
     verify_correction,
 )
+from simplifi.client import read_transactions
 from simplifi.errors import ReadOnlyViolation, SimplifiError
 from simplifi.journal_store import JournalStore
 from simplifi.review_models import (
@@ -82,8 +83,9 @@ def prepare_transaction_plan(client, review_dir, *, plan_path, decision_ids=None
                 requests[tid] = {**request, "decision_ids": [d.id]}
     operations = []
     cached = {str(t["id"]): t for t in review.current.transactions}
-    for tid, request in requests.items():
-        original = client.transaction(tid)
+    for (tid, request), original in zip(
+        requests.items(), read_transactions(client, requests), strict=True
+    ):
         if request["action"] == "confirm" and original != cached.get(tid):
             raise SimplifiError("Confirmation changed since review; refresh and review it again")
         operations.append(
@@ -104,7 +106,8 @@ def prepare_transaction_plan(client, review_dir, *, plan_path, decision_ids=None
         )
     # Reject drift during preparation as well as during execution.
     if categories != client.categories() or any(
-        client.transaction(op.transaction_id) != op.original for op in operations
+        current != op.original
+        for op, current in zip(operations, read_transactions(client, requests), strict=True)
     ):
         raise SimplifiError("Selected data changed during preparation")
     plan = TransactionPlan(
@@ -184,8 +187,10 @@ def _verify(op, current):
 def _reconcile(client, plan, state, journal):
     updated = state
     # Preflight every selected record before acknowledging or dispatching writes.
-    for index, (op, step) in enumerate(zip(plan.operations, state.steps)):
-        current = client.transaction(op.transaction_id)
+    rows = read_transactions(client, [op.transaction_id for op in plan.operations])
+    for index, (op, step, current) in enumerate(
+        zip(plan.operations, state.steps, rows, strict=True)
+    ):
         if step.status == OperationState.PENDING:
             if current != op.original:
                 raise SimplifiError("Selected transaction changed; prepare a new plan")
@@ -275,21 +280,21 @@ def execute_transaction_plan(client, plan_path, *, confirmation, journal_dir, re
             journal.save_backup(index, op, confirmation)
             state = journal.checkpoint(state.replace_step(index, OperationState.DISPATCHED))
             if op.action == "category" and not op.exclusions and not op.text_changes:
-                update_category(
+                verified = update_category(
                     client,
                     op.original,
                     op.category,
                     backup_path=Path(journal_dir) / f"write-{index:08d}.dpapi",
                 )
             elif op.action == "transfer" and not op.exclusions and not op.text_changes:
-                update_transfer_classification(
+                verified = update_transfer_classification(
                     client,
                     op.original,
                     incoming=op.incoming,
                     backup_path=Path(journal_dir) / f"write-{index:08d}.dpapi",
                 )
             elif op.action != "confirm":
-                update_transaction_fields(
+                verified = update_transaction_fields(
                     client,
                     op.original,
                     category=op.category,
@@ -298,7 +303,20 @@ def execute_transaction_plan(client, plan_path, *, confirmation, journal_dir, re
                     **({"text_changes": op.text_changes} if op.text_changes else {}),
                     backup_path=Path(journal_dir) / f"write-{index:08d}.dpapi",
                 )
-            state = _reconcile(client, plan, state, journal)
+            else:
+                verified = client.transaction(op.transaction_id)
+            # Scoped writers already read back the exact record. A missing receipt
+            # still requires an independent read, never a second dispatch.
+            if verified is None:
+                verified = client.transaction(op.transaction_id)
+            _verify(op, verified)
+            if index == len(plan.operations) - 1:
+                # Leave the final step dispatched until the entire batch reconciles.
+                state = _reconcile(client, plan, state, journal)
+            else:
+                state = journal.checkpoint(
+                    state.replace_step(index, OperationState.VERIFIED, verified)
+                )
         _project(review_dir, plan, state, confirmation)
     return journal.status()
 
