@@ -196,7 +196,13 @@ def start_rolling(directory, sources, *, days=None):
             **review.context.get("added_originals", {}),
             **{str(t["id"]): t for t in review.original.transactions},
         }
-        keep = {tid for tid, t in rows.items() if (transaction_date(t) or "") >= start.isoformat()}
+        keep = set()
+        for tid, t in rows.items():
+            day = transaction_date(t) or ""
+            if start.isoformat() <= day <= end.isoformat():
+                keep.add(tid)
+            elif day > end.isoformat() and not t.get("isDeleted"):
+                rolling["next_due"] = min(rolling.get("next_due", day), day)
         keep.update(tid for tid, t in rows.items() if t.get("source") == "QCS_REFRESH_BANK_PENDING")
         keep.update(i["transaction_id"] for i in review.context.get("sync_issues", []))
         keep.update(i.get("transaction_id") for i in review.context.get("import_issues", []))
@@ -328,9 +334,18 @@ def advance(review, directory, start, end, selected):
             "source"
         ) == "QCS_REFRESH_BANK_PENDING":
             keep.add(str(t["id"]))
+    # A linked counterpart can legitimately be older than the rolling window.
+    pairs = [
+        (str(t["id"]), str(t["transfer"]["id"]))
+        for t in review.current.transactions
+        if (t.get("transfer") or {}).get("id")
+    ]
     # Keep whole decision groups for any active member, including in-flight plans.
     while True:
         count = len(keep)
+        for a, b in pairs:
+            if a in keep or b in keep:
+                keep.update((a, b))
         for d in review.decisions:
             members = {review.replacements.get(t, t) for t in d.transaction_ids}
             if members & keep:

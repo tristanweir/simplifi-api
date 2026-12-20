@@ -270,14 +270,7 @@ def analyze(
             ordinary(t)
             and not investment_activity(t, accounts)
             and day
-            and (
-                snapshot.start.isoformat() <= day <= snapshot.end.isoformat()
-                or (
-                    selected_ids is not None
-                    and str(t["id"]) in selected_ids
-                    and day <= snapshot.end.isoformat()
-                )
-            )
+            and snapshot.start.isoformat() <= day <= snapshot.end.isoformat()
         ):
             owner = preferences.account_owners.get(str(t.get("accountId")))
             payee = normalize(transaction_payee(t))

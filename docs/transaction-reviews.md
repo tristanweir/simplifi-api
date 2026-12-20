@@ -26,8 +26,21 @@ and preceding calendar month, using UTC dates. A longer gap extends the window
 back to the last covered date for the catch-up sync. Set a persistent lookback
 with `--days 35` at initialization or sync. Restore the default with
 `sync --calendar`. Widening triggers a date-based backfill. Omit manual cursor
-overrides for rolling sync. Periodic `sync --full` still checks for missing rows.
-Nothing runs in the background.
+overrides for rolling sync. Nothing runs in the background.
+
+Rolling deltas send both the modification cursor and the transaction start date.
+Only new records dated within the window enter the review. If a future record
+appears, the next sync on or after its date rereads the window so the record
+can enter even if it was never modified again. Older backdated additions belong
+in a historical review. Use periodic `sync --full` to check cached records that
+fall outside the server filter, including moved or deleted transactions.
+
+If a previous delta imported older history, run
+`simplifi-review compact --trim-rolling --review .local/transaction-review-rolling`.
+This optional local repair verifies an encrypted backup before trimming unchanged
+historical additions and their automatic flags. It requires evidence of the
+original sync window and preserves decisions, recorded outcomes, pending items
+and linked counterparts of retained transactions.
 
 The new directory keeps preferences, account context, accepted reimbursement
 offsets, explicit deferrals, pending decisions as unresolved notes, and blocked

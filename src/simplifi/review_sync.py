@@ -171,17 +171,23 @@ def sync_review(client, directory, *, modified_after=None, full=False, days=None
             if start < review.current.start:
                 modified_after = None
         cached = {str(t["id"]): t for t in review.current.transactions}
-        # A delta is unbounded by date so moved records and tombstones can be observed.
-        params = (
-            {"modified_after": modified_after}
-            if modified_after
-            else {"date_on_after": start.isoformat()}
-        )
+        # Fixed reviews still need the unbounded change feed for moved records.
+        # Rolling reviews constrain both modification time and transaction date.
+        first, last = start.isoformat(), end.isoformat()
+        params = {"date_on_after": first} if rolling is not None or not modified_after else {}
+        next_due = rolling.get("next_due") if rolling is not None else None
+        if modified_after and (not next_due or next_due > last):
+            params["modified_after"] = modified_after
+        else:
+            # A previously observed future row can become due without a modification.
+            # Read this window once without the cursor, retaining normal delta absence rules.
+            next_due = None
         rows, categories, accounts = read_snapshot(client, params)
         observed = {str(t["id"]): t for t in rows}
         if len(observed) != len(rows):
             raise SimplifiError("Duplicate transaction IDs in sync")
         results, added = {}, {}
+        outside = 0
         for tid, t in observed.items():
             _validate_transaction(t)
             if tid in review.replacements and not t.get("isDeleted"):
@@ -189,17 +195,20 @@ def sync_review(client, directory, *, modified_after=None, full=False, days=None
                     "A previously replaced ID reappeared; investigate before syncing"
                 )
             day = transaction_date(t)
-            inside = day and (
-                (rolling is not None and (modified_after or day >= start.isoformat()))
-                or start.isoformat() <= day <= end.isoformat()
-            )
             if tid in cached:
+                # Always reconcile returned tombstones and known rows, even if moved.
                 results[tid] = t
-            elif inside and not t.get("isDeleted"):
-                added[tid] = t
+            elif not t.get("isDeleted"):
+                if first <= day <= last:
+                    added[tid] = t
+                elif rolling is not None:
+                    outside += 1
+                    if day > last and (next_due is None or day < next_due):
+                        next_due = day
         issues = {i["transaction_id"]: i for i in review.context.get("sync_issues", [])}
-        for tid in observed:
-            issues.pop(tid, None)
+        for tid, row in observed.items():
+            if tid in cached or tid in added or row.get("isDeleted"):
+                issues.pop(tid, None)
         if modified_after is None:
             # An absent list row is not proof of deletion or a replacement ID.
             for tid in sorted(cached.keys() - observed.keys()):
@@ -226,8 +235,14 @@ def sync_review(client, directory, *, modified_after=None, full=False, days=None
             }
         wire, changed = refreshed_wire(review, results, invalidated=newly_missing)
         wire["current"].update(start=start, end=end)
-        if rolling is not None and (calendar or days is not None):
-            wire["context"]["rolling"]["days"] = days
+        if rolling is not None:
+            policy = wire["context"]["rolling"]
+            if calendar or days is not None:
+                policy["days"] = days
+            if next_due:
+                policy["next_due"] = next_due
+            else:
+                policy.pop("next_due", None)
         wire["current"]["transactions"].extend(added.values())
         wire["current"]["categories"] = categories
         wire["current"]["accounts"] = accounts
@@ -252,6 +267,7 @@ def sync_review(client, directory, *, modified_after=None, full=False, days=None
         wire["history"].append(
             {
                 "kind": "sync",
+                "window_start": first,
                 "started_at": started,
                 "modified_after": modified_after,
                 "added_ids": sorted(added),
@@ -267,16 +283,17 @@ def sync_review(client, directory, *, modified_after=None, full=False, days=None
                 for tid, t in cached.items()
                 if review.current.end.isoformat() < (transaction_date(t) or "") <= end.isoformat()
             }
-            selected = (set(added) | set(changed) | due) - issues.keys()
-            advance(updated, directory, start, end, selected)
+            candidates = (set(added) | set(changed) | due) - issues.keys()
+            advance(updated, directory, start, end, candidates)
+            in_window = {
+                str(t["id"])
+                for t in updated.current.transactions
+                if not t.get("isDeleted") and first <= (transaction_date(t) or "") <= last
+            }
+            selected = candidates & in_window
             # Balance changes are common and do not affect classification.
             if _analysis_inputs(updated.current) != _analysis_inputs(review.current):
-                selected = {
-                    str(t["id"])
-                    for t in updated.current.transactions
-                    if start.isoformat() <= (transaction_date(t) or "") <= end.isoformat()
-                } | selected
-                selected -= issues.keys()
+                selected = in_window - issues.keys()
         if selected is None or selected:
             updated = _analyzed(updated, selected=selected)
         else:
@@ -284,17 +301,26 @@ def sync_review(client, directory, *, modified_after=None, full=False, days=None
         replace_encrypted(Path(directory) / "review.dpapi", updated.to_wire())
     return {
         **(
-            {"analyzed_candidates": len(selected) if selected is not None else "full"}
+            {
+                "analyzed_candidates": len(selected),
+                "received": len(rows),
+                "ignored_outside_window": outside,
+                "date_backfill": bool(modified_after and "modified_after" not in params),
+            }
             if rolling is not None
             else {}
         ),
         "added": len(added),
         "changed": len(changed),
         "missing": len(issues),
-        "delta": modified_after is not None,
+        "delta": "modified_after" in params,
         "summary": review_summary(updated),
         "live_changes": False,
-        "coverage_warning": "Delta absence cannot establish deletion; periodically run a full sync."
+        "coverage_warning": (
+            "A rolling sync can miss changes outside the window. Use refresh for specific IDs or --full for a cached-record audit."
+            if rolling is not None
+            else "Delta absence cannot establish deletion; periodically run a full sync."
+        )
         if modified_after
         else None,
     }

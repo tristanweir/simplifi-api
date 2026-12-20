@@ -89,9 +89,11 @@ By default, sync requests changes since the last covered pull began. A review wi
 Use `with simplifi.reviews.review_task():` around related library calls to share validated reads for the duration of the task. CLI commands do this automatically. Replacing either encrypted review file triggers a fresh read.
 
 Full sync reads the review date window and looks up previously cached records
-missing from the list. A delta reads modifications without a date filter so it
-can observe moved records and deletion tombstones. Delta absence is not deletion;
-periodically use full sync. A missing exact lookup becomes a blocked evidence gap,
+missing from the list. Fixed reviews read modifications across dates to catch
+moves and tombstones. Rolling reviews also send the window start and check
+the effective date locally. A missing row in a delta proves nothing about
+deletion. Periodically use full sync to check cached rows that moved outside
+the window. A missing exact lookup becomes a blocked evidence gap,
 with its last-known data retained. Sync never guesses replacement IDs.
 
 The immutable original snapshot remains intact. New records retain separate

@@ -66,7 +66,12 @@ def main(argv=None):
     download.add_argument("--start", type=date.fromisoformat, required=True)
     download.add_argument("--end", type=date.fromisoformat, required=True)
     commands.add_parser("summary", parents=[review_args])
-    commands.add_parser("compact", parents=[review_args])
+    compact = commands.add_parser("compact", parents=[review_args])
+    compact.add_argument(
+        "--trim-rolling",
+        action="store_true",
+        help="Back up and retire untracked historical rows from older rolling deltas",
+    )
     commands.add_parser("inventory", parents=[review_args])
     reconcile = commands.add_parser("reconcile", parents=[review_args])
     reconcile.add_argument("--transaction-id", required=True)
@@ -226,7 +231,7 @@ def _run(args, parser):
         elif args.command == "receipt-inspect":
             result = inspect_transaction_receipt(args.receipt)
         elif args.command == "compact":
-            result = compact_review(args.review)
+            result = compact_review(args.review, trim_rolling=args.trim_rolling)
         elif args.command == "summary":
             result = review_summary(load_review(args.review))
         elif args.command == "inventory":

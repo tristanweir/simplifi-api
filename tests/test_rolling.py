@@ -8,12 +8,13 @@ import pytest
 
 from simplifi.errors import SimplifiError
 from simplifi.review_cli import main
+from simplifi.review_compaction import compact_review
 from simplifi.review_management import confirm_records, unresolved_findings
 from simplifi.review_models import Decision, Finding, Review, Snapshot
 from simplifi.review_sync import sync_review
 from simplifi.reviews import create_review, load_review, replace_encrypted
 from simplifi.rolling import start_rolling, window_start
-from simplifi.transaction_rules import digest, load_encrypted
+from simplifi.transaction_rules import digest, load_encrypted, save_encrypted
 
 STAMP = "2025-12-31T12:00:00+00:00"
 
@@ -150,7 +151,7 @@ def test_delta_only_analyzes_changed_and_new(active, monkeypatch):
     directory, client = active
     client.transactions.return_value = [row("fresh", "2026-01-04", "new")]
     result = sync_review(client, directory)
-    client.transactions.assert_called_once_with(modified_after=STAMP)
+    client.transactions.assert_called_once_with(date_on_after="2025-12-01", modified_after=STAMP)
     assert result["analyzed_candidates"] == 1
     r = load_review(directory)
     assert r.current.start == date(2025, 12, 1)
@@ -163,18 +164,24 @@ def test_delta_only_analyzes_changed_and_new(active, monkeypatch):
     assert load_review(directory).findings == r.findings
 
 
-def test_late_arrivals_and_future_activation(active, monkeypatch):
+def test_rolling_excludes_old_arrivals_and_backfills_future_when_due(active, monkeypatch):
     directory, client = active
     client.transactions.return_value = [
         row("late", "2024-07-01", "new"),
         row("future", "2026-02-06", "new"),
     ]
-    sync_review(client, directory)
-    tids = {t for f in load_review(directory).findings for t in f.transaction_ids}
-    assert "late" in tids and "future" not in tids
-    client.transactions.return_value = []
+    result = sync_review(client, directory)
+    assert result["ignored_outside_window"] == 2
+    assert result["added"] == result["analyzed_candidates"] == 0
+    r = load_review(directory)
+    assert not ({"late", "future"} & {str(t["id"]) for t in r.current.transactions})
+    assert not ({"late", "future"} & r.context["added_originals"].keys())
+    assert r.context["rolling"]["next_due"] == "2026-02-06"
     monkeypatch.setattr("simplifi.review_sync.now", lambda: "2026-02-07T00:00:00+00:00")
-    sync_review(client, directory)
+    result = sync_review(client, directory)
+    assert result["date_backfill"] and not result["delta"]
+    client.transactions.assert_called_with(date_on_after="2026-01-01")
+    assert "next_due" not in load_review(directory).context["rolling"]
     assert "future" in {t for f in load_review(directory).findings for t in f.transaction_ids}
 
 
@@ -336,3 +343,147 @@ def test_source_pending_change_is_never_reauthorized(tmp_path):
     r = load_review(dest)
     assert all(d.action == "unresolved" for d in r.decisions)
     assert any("implicit2025" in d.transaction_ids and "journal" in d.note for d in r.decisions)
+
+
+def test_historical_rewrites_do_not_flood_review_or_peer_groups(active):
+    directory, client = active
+    old = [
+        row(f"historical-{i}", "2023-06-12", "new", payee="Sample", modifiedAt=STAMP)
+        for i in range(1500)
+    ]
+    client.transactions.return_value = [
+        *old,
+        row("start", "2025-12-01", payee="Sample"),
+        row("end", "2026-01-15", payee="Sample"),
+        row("bank-date", "2026-01-01", "new", cpData={"txnOn": "2025-11-30"}),
+    ]
+    summary = sync_review(client, directory)
+    r = load_review(directory)
+    assert summary["received"] == 1503 and summary["ignored_outside_window"] == 1501
+    assert summary["added"] == summary["analyzed_candidates"] == 2
+    assert summary["summary"]["transactions"] == 4
+    assert "historical-" not in json.dumps(r.to_wire())
+    assert "bank-date" not in json.dumps(r.to_wire())
+    assert len(r.findings) == 1
+    client.transactions.return_value = old
+    result = sync_review(client, directory)
+    assert result["analyzed_candidates"] == result["added"] == 0
+    assert load_review(directory).findings == r.findings
+
+
+def test_cached_old_changes_and_tombstones_still_reconcile(active):
+    directory, client = active
+    client.transactions.return_value = [
+        row("open2025", "2025-02-12", "new"),
+        {"id": "recent2025", "isDeleted": True},
+        {"id": "never-cached", "isDeleted": True},
+    ]
+    result = sync_review(client, directory)
+    assert result["changed"] == 2 and result["analyzed_candidates"] == 0
+    r = load_review(directory)
+    rows = {t["id"]: t for t in r.current.transactions}
+    assert rows["recent2025"]["isDeleted"] and "never-cached" not in rows
+    assert rows["open2025"]["coa"]["id"] == "new"
+    assert r.context["added_originals"]["open2025"]["coa"]["id"] == "old"
+    assert len(r.findings) == 1 and unresolved_findings(directory)[0]["number"] == 8
+
+
+def test_full_refresh_checks_older_carried_records_by_id(active):
+    directory, client = active
+    client.transactions.return_value = [
+        row("recent2025", "2025-12-12", payee="Sample"),
+        row("unrelated", "2023-01-01"),
+    ]
+    client.transaction.return_value = row("open2025", "2025-02-12", "new")
+    result = sync_review(client, directory, full=True)
+    client.transactions.assert_called_once_with(date_on_after="2025-12-01")
+    client.transaction.assert_called_once_with("open2025")
+    assert result["added"] == 0 and result["changed"] == 1
+
+
+@pytest.mark.parametrize("damage", [None, "digest", "staging"])
+def test_trim_only_proven_spillover_and_verify_backup(active, monkeypatch, damage):
+    directory, client = active
+    wire = load_review(directory).to_wire()
+    olddate = "2024-03-04"
+    extra = [
+        row("noise", olddate),
+        row("retained", olddate),
+        row("pending", olddate, state="PENDING"),
+        row("linked", olddate, transfer={"id": "recent2025"}),
+        row("blocked", olddate),
+        row("manual", olddate),
+        row("changed", olddate),
+        row("evidence", olddate),
+    ]
+    wire["current"]["transactions"].extend(extra)
+    wire["context"]["added_originals"].update({t["id"]: dict(t) for t in extra})
+    wire["context"]["sync_issues"] = [{"transaction_id": "blocked", "reason": "missing"}]
+    wire["context"]["added_originals"]["changed"]["amount"] = -1
+    wire["history"].append(
+        {
+            "kind": "sync",
+            "modified_after": "2025-12-10T00:00:00Z",
+            "started_at": STAMP,
+            "added_ids": [t["id"] for t in extra],
+        }
+    )
+    archived = digest(wire)
+    path = directory / "retired" / (archived[:16] + ".dpapi")
+    save_encrypted(path, wire if damage != "digest" else {})
+    wire["history"] = [
+        {"kind": "retirement", "archive_digest": archived},
+        {"kind": "evidence", "finding_id": "doc", "note": "checked"},
+    ]
+    for number, (fid, tids) in enumerate(
+        [
+            ("group", ["recent2025", "noise", "retained"]),
+            ("doc", ["evidence"]),
+            ("special", ["manual"]),
+            ("automatic", ["noise"]),
+        ],
+        9,
+    ):
+        wire["findings"].append(
+            {
+                "id": fid,
+                "number": number,
+                "title": "Example",
+                "rationale": "Example",
+                "transaction_ids": tids,
+                "evidence": {}
+                if fid == "special"
+                else {"analysis": "mixed", "reference_transaction_ids": tids},
+            }
+        )
+    wire["decisions"].append(
+        {
+            "id": "hold",
+            "finding_id": "group",
+            "transaction_ids": ["retained"],
+            "action": "unresolved",
+        }
+    )
+    replace_encrypted(directory / "review.dpapi", wire)
+    before = (directory / "review.dpapi").read_bytes()
+    initial = load_review(directory)
+    if damage == "staging":
+        monkeypatch.setattr(
+            "simplifi.review_compaction.save_encrypted",
+            lambda path, value: save_encrypted(path, {**value, "decisions": []}),
+        )
+    if damage:
+        with pytest.raises(SimplifiError):
+            compact_review(directory, trim_rolling=True)
+        assert before == (directory / "review.dpapi").read_bytes()
+        return
+    result = compact_review(directory, trim_rolling=True)
+    assert result["trimmed_transactions"] == 1
+    assert next(directory.glob("precompact-*.dpapi")).read_bytes() == before
+    after = load_review(directory)
+    assert after.decisions == initial.decisions and after.history == initial.history
+    assert "noise" not in json.dumps(after.to_wire())
+    assert after.context["rolling"]["number_floor"] == 12
+    assert after.findings[1].transaction_ids == ["recent2025", "retained"]
+    assert compact_review(directory, trim_rolling=True)["backup"] is None
+    client.transactions.assert_not_called()
