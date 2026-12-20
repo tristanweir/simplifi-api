@@ -249,6 +249,7 @@ def analyze(
     resolved_ids=(),
     selected_ids=None,
     merchant_categories=None,
+    recommendations=None,
     number_floor=0,
 ):
     """Candidates only, retaining prior IDs, numbers, evidence, and group members."""
@@ -282,6 +283,7 @@ def analyze(
         normalize(k): [normalize(v) for v in values]
         for k, values in preferences.statement_aliases.items()
     }
+    history_targets = {}
     for (owner, payee), rows in sorted(groups.items()):
         if selected_ids is not None and not any(str(t["id"]) in selected_ids for t in rows):
             continue
@@ -294,7 +296,7 @@ def analyze(
             for t in rows
             if applicable[str(t["id"])] and all(c.accepts(t) for c in applicable[str(t["id"])])
         }
-        if merchant_categories is not None:
+        if merchant_categories is not None or recommendations is not None:
             unassigned = [t for t in rows if t["coa"]["type"] == "UNCATEGORIZED"]
             if unassigned:
                 candidates.append(
@@ -310,12 +312,20 @@ def analyze(
                 if applicable[tid]:
                     continue
                 key = digest([str(t.get("accountId")), normalize(transaction_payee(t))])
-                known = merchant_categories.get(key, [])
+                known = (merchant_categories or {}).get(key, [])
+                if recommendations is not None:
+                    hint = recommendations.get(tid)
+                    if not hint:
+                        continue
+                    known = [hint["category_id"]]
+                    if (merchant_categories or {}).get(key) != known:
+                        key = digest([key, known[0]])
                 if (
                     len(known) == 1
                     and known[0] in categories
                     and str(t["coa"].get("id")) != known[0]
                 ):
+                    history_targets[key] = known[0]
                     candidates.append(
                         (
                             "history-" + key,
@@ -396,7 +406,7 @@ def analyze(
                 },
             )
             if kind.startswith("history-"):
-                category_id = merchant_categories[kind.removeprefix("history-")][0]
+                category_id = history_targets[kind.removeprefix("history-")]
                 finding = finding.model_copy(
                     update={
                         "evidence": {

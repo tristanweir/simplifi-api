@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from simplifi.errors import SimplifiError
 from simplifi.reconciliation import investment_activity
+from simplifi.review_advice import remember
 from simplifi.review_management import REFRESH_NOTE
 from simplifi.review_models import Review, Snapshot
 from simplifi.review_preferences import ReviewPreferences, normalize, preferences_for
@@ -91,8 +92,11 @@ def _preferences(reviews):
     return ReviewPreferences.model_validate(merged).to_wire()
 
 
-def learn_categories(review, known):
+def learn_categories(review, policy):
     """Only exact, unambiguous account/payee matches can generate suggestions."""
+    known = policy["merchant_categories"]
+    examples = policy.setdefault("examples", {})
+    accounts = {str(a["id"]): a for a in review.current.accounts}
     outcomes = execution_outcomes(review)
     current = {str(t["id"]): t for t in review.current.transactions}
     blocked = {
@@ -106,13 +110,24 @@ def learn_categories(review, known):
         if d.action == "unresolved"
         for t in d.transaction_ids
     )
+    for tid in blocked:
+        prior = examples.pop(digest(tid), None)
+        if prior:
+            known.pop(digest([prior["account"], prior["merchant"]]), None)
     for d in review.decisions:
         if d.action not in {"confirm", "category"}:
             continue
         for source in d.transaction_ids:
             tid = review.replacements.get(source, source)
             row = current.get(tid)
-            if not row or tid in blocked or source in blocked or not ordinary(row):
+            if (
+                not row
+                or tid in blocked
+                or source in blocked
+                or not ordinary(row)
+                or investment_activity(row, accounts)
+                or row.get("state") == "PENDING"
+            ):
                 continue
             coa = row["coa"]
             if coa["type"] != "CATEGORY" or not coa.get("id") or not row.get("accountId"):
@@ -126,9 +141,25 @@ def learn_categories(review, known):
             if not name or name == "(unknown)":
                 continue
             key = digest([str(row["accountId"]), name])
+            remember(
+                examples, row, category, d.action == "category" and outcomes.get(tid) == "changed"
+            )
             values = known.setdefault(key, [])
             if category not in values:
                 values.append(category)
+
+
+def seed_history(review, sources):
+    """Opt-in upgrade for pre-existing rolling reviews using their exact sources."""
+    policy = review.context["rolling"]
+    archives = {a["review_id"]: a["digest"] for a in policy["archives"]}
+    for path in sources:
+        source = load_review(path)
+        if source.current.dataset_id != review.current.dataset_id or archives.get(
+            source.id
+        ) != digest(source.to_wire()):
+            raise SimplifiError("Learning source differs from the original handoff")
+        learn_categories(source, policy)
 
 
 def _dispositions(review):
@@ -233,7 +264,7 @@ def start_rolling(directory, sources, *, days=None):
         for key in ("private_account_context", "escrow_budgeting"):
             if key in review.context:
                 context[key] = review.context[key]
-        learn_categories(review, rolling["merchant_categories"])
+        learn_categories(review, rolling)
         rows = {str(t["id"]): t for t in review.current.transactions}
         originals = {
             **review.context.get("added_originals", {}),
@@ -365,7 +396,7 @@ def advance(review, directory, start, end, selected, *, retired_pending=frozense
     rolling = review.context["rolling"]
     if rolling["version"] != 1:
         raise SimplifiError("Unsupported rolling review version")
-    learn_categories(review, rolling["merchant_categories"])
+    learn_categories(review, rolling)
     keep = set(selected)
     keep.update(review.replacements.get(tid, tid) for _, tid, _ in _open(review))
     for key in ("import_issues", "sync_issues"):

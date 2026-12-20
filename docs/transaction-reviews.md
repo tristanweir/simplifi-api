@@ -85,6 +85,53 @@ counts on stderr. Timers can overlap. API timings measure read requests, includi
 any authentication retry. Scoped writes remain sequential. Independent reads can
 use up to four workers with separate sessions and coordinated refresh.
 
+## Review recent activity
+
+Run `simplifi-review review --review .local/transaction-review-rolling` for a
+read-only sync and a single JSON report. It refreshes the local encrypted
+review. Each new, changed or newly due entry in the window appears once, with
+its signed amount, current category, transaction-level exclusions, open finding
+numbers and any suggested category. Account defaults may differ. The report
+includes outstanding finding numbers, blocked counts, rule suggestions and
+timings in milliseconds. It contains private data. Keep output out of logs
+and source control. Regular `sync` skips reporting and rule reads.
+
+New rolling reviews learn from their source reviews during initialization.
+To enrich an older review once, supply each original directory explicitly.
+The client checks the dataset, review identity and full handoff digest before
+accepting prior evidence. This first run can take longer than a normal sync.
+
+```powershell
+simplifi-review review --review .local/transaction-review-rolling --source .local/previous --source .local/current
+simplifi-review health --review .local/transaction-review-rolling --journal .local/external-journal
+```
+
+The encrypted review keeps compact examples of confirmed classifications and
+verified category decisions, keyed by transaction identity. Account, normalized
+payee and payment direction anchor the comparison. Matching bank descriptions
+and exact decimal amounts narrow the sample. Weekly, fortnightly and monthly
+intervals can raise confidence. High confidence requires matching examples on
+at least two different dates and supporting detail, or an explicit unambiguous
+category convention. Older payee-only hints are marked for review. Configured
+payment channels are excluded from learned recommendations.
+
+Two verified corrections on different dates for the same account and exact
+bank description can prompt a future-only category rule. The report checks
+active matches and learned examples for conflicting classifications and reads
+the current rules once if needed. Broad or uncertain overlaps go to `held`.
+The sample covers retained history. Check the server preview in the separate
+rule creation workflow before approval. Reporting never prepares or executes
+a write. A failed rule read stops the report before saving the new cursor.
+
+`health` runs offline and reports aggregate diagnostics without printing
+tokens, private paths or transaction values. It checks local token expiry,
+cache consistency, referenced encrypted archives and journal checkpoints.
+A refreshable token still needs a successful server refresh. This command
+does not validate server access. Journal discovery covers the review tree.
+Use repeatable `--journal` on either command for external journal directories.
+A combined review stops before sync on an incomplete or inconsistent journal.
+Investigate the original plan before resuming. Do not resend an uncertain write.
+
 ## Start a fixed review
 
 ```powershell

@@ -648,3 +648,300 @@ def test_trim_only_proven_spillover_and_verify_backup(active, monkeypatch, damag
     assert after.findings[1].transaction_ids == ["recent2025", "retained"]
     assert compact_review(directory, trim_rolling=True)["backup"] is None
     client.transactions.assert_not_called()
+
+
+def _history(directory, *, corrected=True):
+    review = load_review(directory)
+    rows = [
+        row("example-a", "2025-11-05", payee="Store", cpData={"payee": "Example Store"}),
+        row("example-b", "2025-12-05", payee="Store", cpData={"payee": "Example Store"}),
+    ]
+    ids = [t["id"] for t in rows]
+    review.current.transactions.extend(rows)
+    review.context["added_originals"].update({t["id"]: t for t in rows})
+    review.findings.append(
+        Finding(id="merchant", number=50, title="Review", rationale="Sample", transaction_ids=ids)
+    )
+    review.decisions.append(
+        Decision(
+            id="choice",
+            finding_id="merchant",
+            transaction_ids=ids,
+            action="category" if corrected else "confirm",
+            category_id="old" if corrected else None,
+        )
+    )
+    if corrected:
+        review.history.append({"kind": "execution", "outcomes": dict.fromkeys(ids, "changed")})
+    replace_encrypted(directory / "review.dpapi", review.to_wire())
+
+
+def test_combined_cli_shows_deduplicated_advice_and_timings(active, monkeypatch, capsys):
+    directory, client = active
+    _history(directory)
+    fresh = row(
+        "fresh",
+        "2026-01-05",
+        "new",
+        payee="Store",
+        amount="-9.00",
+        cpData={"payee": "Example Store"},
+    )
+    client.transactions.return_value = [fresh]
+    monkeypatch.setattr("simplifi.review_cli.Client", lambda **kwargs: client)
+    main(["review", "--review", str(directory)])
+    result = json.loads(capsys.readouterr().out)
+    assert result["added"] == result["proposed_corrections"] == len(result["activity"]) == 1
+    item = result["activity"][0]
+    assert item["activity"] == "new" and item["category"] == "Other"
+    assert item["suggestion"] == {
+        "category_id": "old",
+        "category": "Food",
+        "examples": 2,
+        "confidence": "high",
+        "cadence": "monthly",
+        "matched_on": ["account", "payee", "direction", "statement", "amount"],
+    }
+    assert set(item["finding_numbers"]) <= set(result["outstanding"]["findings"])
+    assert result["rules"]["held"][0]["reason"] == "mixed_history_or_convention"
+    assert result["timings"]["total_ms"] > 0 and not result["live_changes"]
+    assert load_review(directory).current.transactions[-1] == fresh
+    client.transaction_rules.assert_not_called()
+    assert not any(
+        call[0].startswith(("write", "update", "create")) for call in client.method_calls
+    )
+
+
+def _rule(account="bank", target="old", operator="CONTAINS"):
+    return {
+        "id": "test",
+        "payeeSourceCondition": {
+            "payeeType": "STATEMENT",
+            "payeeMatchingCriteria": [{"payeeMatchingOperator": operator, "payeeName": "STORE"}],
+        },
+        "accountSourceCondition": {"accountSourceType": "SPECIFIC", "accountSourceIds": [account]},
+        "coaTargetCondition": {"type": "CATEGORY", "id": target},
+    }
+
+
+@pytest.mark.parametrize(
+    ("rules", "reason"),
+    [
+        ([_rule()], "existing_rule"),
+        ([_rule(target="new")], "possible_conflict"),
+        ([_rule(operator="UNKNOWN")], "existing_rule"),
+        ([_rule(account="second"), dict(_rule(), isDeleted=True)], None),
+    ],
+)
+def test_future_rule_checks_history_and_existing_scope(active, rules, reason):
+    from simplifi.rule_creation import creation_payload
+
+    directory, client = active
+    _history(directory)
+    client.transaction_rules.return_value = rules
+    result = sync_review(client, directory, report=True)
+    client.transaction_rules.assert_called_once_with()
+    if reason:
+        assert not result["rules"]["suggestions"] and result["rules"]["held"][0]["reason"] == reason
+    else:
+        item = result["rules"]["suggestions"][0]
+        assert item["corrections"] == 2 and item["future_only"]
+        payload = creation_payload(item["changes"], client_id="example-id")
+        assert payload["applyToExistingTransactions"] is False
+        assert payload["accountSourceCondition"]["accountSourceIds"] == ["bank"]
+        assert (
+            payload["payeeSourceCondition"]["payeeMatchingCriteria"][0]["payeeMatchingOperator"]
+            == "EQUALS"
+        )
+    client.transactions.return_value = []
+    again = sync_review(client, directory, report=True)
+    assert again["rules"] == result["rules"] and not again["activity"]
+
+
+def test_unverified_no_training_and_rule_read_failure_atomic(active):
+    directory, client = active
+    _history(directory)
+    review = load_review(directory)
+    client.transaction_rules.side_effect = SimplifiHTTPError(503, "", "")
+    before = (directory / "review.dpapi").read_bytes()
+    with pytest.raises(SimplifiHTTPError):
+        sync_review(client, directory, report=True)
+    assert (directory / "review.dpapi").read_bytes() == before
+    review.history.pop()
+    replace_encrypted(directory / "review.dpapi", review.to_wire())
+    assert not sync_review(client, directory, report=True)["rules"]["suggestions"]
+    assert client.transaction_rules.call_count == 1
+
+
+def test_category_decisions_do_not_cross_direction_or_account(active):
+    directory, client = active
+    _history(directory, corrected=False)
+    client.transactions.return_value = [
+        row("refund", "2026-01-05", "new", payee="Store", amount=9),
+        row("second", "2026-01-05", "new", payee="Store", accountId="second"),
+    ]
+    result = sync_review(client, directory, report=True)
+    assert result["proposed_corrections"] == 0
+    client.transaction_rules.assert_not_called()
+
+
+def test_seed_history_rejects_wrong_archive(active):
+    directory, client = active
+    review = load_review(directory)
+    review.context["rolling"].pop("examples")
+    replace_encrypted(directory / "review.dpapi", review.to_wire())
+    source = directory.parent / "source"
+    sync_review(client, directory, report=True, sources=[source])
+    assert len(load_review(directory).context["rolling"]["examples"]) == 1
+    wire = load_review(source).to_wire()
+    wire["context"]["changed"] = True
+    replace_encrypted(source / "review.dpapi", wire)
+    with pytest.raises(SimplifiError, match="handoff"):
+        sync_review(client, directory, report=True, sources=[source])
+
+
+def test_health_journal_blocks_before_sync(active, monkeypatch):
+    from simplifi.review_health import health
+
+    directory, client = active
+    monkeypatch.setattr("simplifi.review_health.auth_status", lambda: "current")
+    assert health(directory)["ok"]
+    journal = directory / "local-journal"
+    confirmation = digest("mock")
+    step = {"status": "dispatched", "result": None}
+    save_encrypted(
+        journal / "checkpoint-00000000.dpapi",
+        {
+            "version": 1,
+            "previous": None,
+            "plan_digest": confirmation,
+            "sequence": 0,
+            "steps": [step],
+        },
+    )
+    assert health(directory)["journals"]["issues"] == {"missing_backup": 1}
+    save_encrypted(
+        journal / "backup-00000000.dpapi",
+        {"operation": {"transaction_id": "one"}, "plan_digest": confirmation},
+    )
+    assert health(directory)["journals"]["issues"] == {"uncertain_dispatch": 1}
+    with pytest.raises(SimplifiError, match="health"):
+        sync_review(client, directory, report=True)
+    client.transactions.assert_not_called()
+    (journal / "checkpoint-00000000.dpapi").write_bytes(b"bad")
+    assert health(directory)["journals"]["issues"] == {"unreadable_journal": 1}
+
+
+def test_health_reports_only_aggregate_evidence(active, monkeypatch, capsys):
+    directory, _ = active
+    review = load_review(directory)
+    review.history.extend(
+        [
+            {"kind": "evidence", "finding_id": "absent", "note": "private"},
+            {"kind": "retirement", "archive_digest": digest("absent")},
+        ]
+    )
+    review.current.transactions.append(row("orphan", "2026-01-01"))
+    review.context["sync_cursor"] = "2099-01-01T00:00:00Z"
+    replace_encrypted(directory / "review.dpapi", review.to_wire())
+    monkeypatch.setattr("simplifi.review_health.TokenStore", lambda: Mock(load=lambda: None))
+    monkeypatch.setattr("simplifi.review_cli.Client", Mock(side_effect=AssertionError))
+    main(["health", "--review", str(directory)])
+    text = capsys.readouterr().out
+    info = json.loads(text)
+    assert not info["ok"] and info["auth_cache"] == "missing"
+    assert "private" not in text and str(directory) not in text
+    assert info["cache_issues"] == {
+        "invalid_archive": 1,
+        "orphan_evidence": 1,
+        "missing_originals": 1,
+        "invalid_cursor": 1,
+    }
+
+
+@pytest.mark.parametrize(
+    ("access", "refresh", "expected"),
+    [
+        ("2099", "2020", "current"),
+        ("2020", "2099", "refresh_required"),
+        ("2020", "2020", "expired_or_unknown"),
+    ],
+)
+def test_health_no_network_auth_status(monkeypatch, access, refresh, expected):
+    from simplifi.review_health import auth_status
+
+    model = Mock(
+        access_token_expires_at=access + "-01-01T00:00:00Z",
+        refresh_token_expires_at=refresh + "-01-01T00:00:00Z",
+    )
+    monkeypatch.setattr("simplifi.review_health.TokenStore", lambda: Mock(load=lambda: model))
+    assert auth_status() == expected
+
+
+def test_mixed_history_requires_two_consistent_examples(active):
+    from simplifi.review_advice import advice
+    from simplifi.rolling import learn_categories
+
+    directory, _ = active
+    _history(directory, corrected=False)
+    review = load_review(directory)
+    policy = review.context["rolling"]
+    learn_categories(review, policy)
+    sample = row("item", "2026-01-05", "new", payee="Store", cpData={"payee": "Example Store"})
+    review.current.transactions.append(sample)
+    alternative = {
+        **policy["examples"][digest("example-a")],
+        "category": "new",
+        "amount": "-5",
+        "statement": "Other",
+    }
+    policy["examples"][digest("other")] = alternative
+    assert advice(review, {"item"})["item"]["category_id"] == "old"
+    sample["amount"] = -5
+    assert not advice(review, {"item"})
+    sample["amount"] = -9
+    policy["examples"].pop(digest("example-b"))
+    assert not advice(review, {"item"})
+
+
+def test_unanimous_convention_overrides_history_and_rules(active):
+    directory, client = active
+    _history(directory)
+    review = load_review(directory)
+    review.context["analysis_preferences"]["conventions"] = [
+        {"id": "testing", "payee_contains": "Store", "category_ids": ["new"], "note": "example"}
+    ]
+    replace_encrypted(directory / "review.dpapi", review.to_wire())
+    client.transactions.return_value = [row("fresh", "2026-01-05", "old", payee="Store")]
+    result = sync_review(client, directory, report=True)
+    assert result["activity"][0]["suggestion"]["category_id"] == "new"
+    client.transaction_rules.assert_not_called()
+
+
+def test_verified_but_unprojected_journal_is_flagged(active):
+    from simplifi.review_health import check_journals
+
+    directory, _ = active
+    review = load_review(directory)
+    journal = directory.parent / "external"
+    confirmation = digest("example")
+    step = {"status": "verified", "result": {}}
+    save_encrypted(
+        journal / "checkpoint-00000000.dpapi",
+        {
+            "version": 1,
+            "previous": None,
+            "plan_digest": confirmation,
+            "sequence": 0,
+            "steps": [step],
+        },
+    )
+    save_encrypted(
+        journal / "backup-00000000.dpapi",
+        {"operation": {"transaction_id": "one"}, "plan_digest": confirmation},
+    )
+    assert check_journals(directory, [journal], review=review)["issues"] == {
+        "unprojected_execution": 1
+    }
+    review.history.append({"kind": "execution", "plan_digest": confirmation})
+    assert not check_journals(directory, [journal], review=review)["issues"]

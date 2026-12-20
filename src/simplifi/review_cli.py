@@ -15,6 +15,7 @@ from simplifi.relationship_plans import (
     prepare_relationship_plan,
 )
 from simplifi.review_compaction import compact_review
+from simplifi.review_health import health
 from simplifi.review_import import build_legacy_import, import_legacy_review
 from simplifi.review_management import (
     attach_evidence,
@@ -65,6 +66,8 @@ def main(argv=None):
     download = commands.add_parser("download", parents=[review_args])
     download.add_argument("--start", type=date.fromisoformat, required=True)
     download.add_argument("--end", type=date.fromisoformat, required=True)
+    health_cmd = commands.add_parser("health", parents=[review_args])
+    health_cmd.add_argument("--journal", action="append", type=Path, default=[])
     commands.add_parser("summary", parents=[review_args])
     compact = commands.add_parser("compact", parents=[review_args])
     compact.add_argument(
@@ -81,6 +84,13 @@ def main(argv=None):
     pref = commands.add_parser("preferences-set", parents=[review_args])
     pref.add_argument("--stdin", action="store_true", required=True)
     commands.add_parser("analyze", parents=[review_args])
+    report = commands.add_parser(
+        "review",
+        parents=[review_args],
+        help="Sync and show new activity, category and rule suggestions",
+    )
+    report.add_argument("--source", type=Path, action="append", default=[])
+    report.add_argument("--journal", type=Path, action="append", default=[])
     sync = commands.add_parser("sync", parents=[review_args])
     lookback = sync.add_mutually_exclusive_group()
     lookback.add_argument(
@@ -167,6 +177,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     with timings() as stats:
         result = _run(args, parser)
+    if args.command == "review":
+        result["timings"] = dict(stats)
     if args.timings:
         print(json.dumps(dict(stats)), file=sys.stderr)
     print(json.dumps(result, indent=2))
@@ -232,6 +244,8 @@ def _run(args, parser):
             result = inspect_transaction_receipt(args.receipt)
         elif args.command == "compact":
             result = compact_review(args.review, trim_rolling=args.trim_rolling)
+        elif args.command == "health":
+            result = health(args.review, journals=args.journal)
         elif args.command == "summary":
             result = review_summary(load_review(args.review))
         elif args.command == "inventory":
@@ -293,6 +307,10 @@ def _run(args, parser):
                 )
             elif args.command == "refresh":
                 result = refresh_transactions(client, args.review, args.transaction_id)
+            elif args.command == "review":
+                result = sync_review(
+                    client, args.review, report=True, journals=args.journal, sources=args.source
+                )
             elif args.command == "sync":
                 result = sync_review(
                     client,

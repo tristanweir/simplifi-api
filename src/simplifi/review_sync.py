@@ -8,6 +8,8 @@ from simplifi.client import read_snapshot, read_transactions
 from simplifi.errors import SimplifiError, SimplifiHTTPError
 from simplifi.journal_store import JournalStore
 from simplifi.reconciliation import amount
+from simplifi.review_advice import advice, review_report
+from simplifi.review_health import check_journals
 from simplifi.review_management import refreshed_wire
 from simplifi.review_models import Review
 from simplifi.review_preferences import ReviewPreferences, preferences_for
@@ -19,7 +21,7 @@ from simplifi.reviews import (
     replace_encrypted,
     review_summary,
 )
-from simplifi.rolling import advance, bank_pending, pending_candidates, window_start
+from simplifi.rolling import advance, bank_pending, pending_candidates, seed_history, window_start
 from simplifi.views.classify import transaction_date
 
 
@@ -64,6 +66,7 @@ def _analyzed(review, *, selected=None):
         resolved_ids=resolved,
         selected_ids=selected,
         merchant_categories=rolling.get("merchant_categories"),
+        recommendations=advice(review, selected) if rolling else None,
         number_floor=rolling.get("number_floor", 0),
     )
     entry = {"kind": "analysis", "recorded_at": now(), "finding_count": len(findings)}
@@ -222,7 +225,18 @@ def _confirm_absence(client, repeated, cached, observed, params, results, issues
     return absent
 
 
-def sync_review(client, directory, *, modified_after=None, full=False, days=None, calendar=False):
+def sync_review(
+    client,
+    directory,
+    *,
+    modified_after=None,
+    full=False,
+    days=None,
+    calendar=False,
+    report=False,
+    journals=(),
+    sources=(),
+):
     if calendar and days is not None:
         raise SimplifiError("Choose days or calendar lookback, not both")
     if full and modified_after is not None:
@@ -241,6 +255,14 @@ def sync_review(client, directory, *, modified_after=None, full=False, days=None
         if client.dataset_id != review.current.dataset_id:
             raise SimplifiError("Dataset differs from review")
         rolling = review.context.get("rolling")
+        if report:
+            if not rolling:
+                raise SimplifiError("Combined reviews require a rolling review")
+            if check_journals(directory, journals, review=review)["issues"]:
+                raise SimplifiError("Check interrupted executions with health before syncing")
+            if sources:
+                review = review.model_copy(deep=True)
+                seed_history(review, sources)
         if (days is not None or calendar) and rolling is None:
             raise SimplifiError("Lookback applies only to a rolling review")
         cursor = review.context.get("sync_cursor")
@@ -400,8 +422,10 @@ def sync_review(client, directory, *, modified_after=None, full=False, days=None
             updated = _analyzed(updated, selected=selected)
         else:
             updated = Review.model_validate(vars(updated))
+        details = review_report(updated, client, added, changed, due) if report else {}
         replace_encrypted(Path(directory) / "review.dpapi", updated.to_wire())
     return {
+        **details,
         **(
             {
                 "analyzed_candidates": len(selected),

@@ -12,6 +12,16 @@ as upstream. Keep changes small enough to review and contribute independently.
 4. Document endpoint changes in `docs/endpoint-map.md`.
 5. Authentication errors must not contain response bodies, token values, or passwords.
 
+## Privacy checks
+
+Before pushing, run `python scripts/scan_changes.py (git rev-parse origin/main) (git rev-parse HEAD)`
+from PowerShell. GitHub Actions runs the same check on pushes and pull requests.
+It examines every outgoing commit for sensitive filenames and common credential
+and personal-data patterns in text additions and commit messages. The output
+contains short commit IDs and labels only. Review staged content manually too.
+Pattern checks can miss personal information, binary contents and unfamiliar
+secret formats. CI runs after upload.
+
 ## Development
 
 ```powershell

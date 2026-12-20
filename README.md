@@ -152,6 +152,9 @@ review evidence offline. Finding lookup, unresolved lists, selected refresh and
 verified receipt imports support ongoing review without custom scripts.
 Confirmations, exceptions, partial resolutions and
 reimbursement offsets are recorded without creating rules or transfer links.
+Use `simplifi-review review --review .local/transaction-review-rolling` for
+recent activity and suggested corrections. Use `simplifi-review health` with
+the same review directory for offline diagnostics.
 See [transaction reviews](docs/transaction-reviews.md) for commands and safeguards.
 Cached account-trail reconciliation, encrypted analysis preferences, incremental
 sync and read-only rule boundary probes are described in
