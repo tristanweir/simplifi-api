@@ -10,6 +10,8 @@ from simplifi.review_models import Review
 from simplifi.reviews import load_review, now, record_decisions, replace_encrypted, review_summary
 from simplifi.transaction_rules import digest
 
+REFRESH_NOTE = "Live evidence changed during refresh; review again."
+
 
 def show_finding(directory, number):
     review = load_review(directory)
@@ -141,6 +143,13 @@ def refresh_transactions(client, directory, transaction_ids):
         if any(str(t.get("id")) != tid for tid, t in results.items()):
             raise SimplifiError("Refresh returned a different transaction ID")
         wire, changed = refreshed_wire(review, results)
+        # Successful exact reads break a pending row's consecutive absence.
+        if "rolling" in wire["context"]:
+            wire["context"]["sync_issues"] = [
+                i
+                for i in wire["context"].get("sync_issues", [])
+                if i["transaction_id"] not in results
+            ]
         updated = Review.model_validate(wire)
         replace_encrypted(Path(directory) / "review.dpapi", updated.to_wire())
     return {
@@ -193,7 +202,7 @@ def refreshed_wire(review, results, *, invalidated=()):
                     "finding_id": f.id,
                     "transaction_ids": selected,
                     "action": "unresolved",
-                    "note": "Live evidence changed during refresh; review again.",
+                    "note": REFRESH_NOTE,
                 }
             )
     wire["decisions"] = [d for d in wire["decisions"] if d["transaction_ids"]]

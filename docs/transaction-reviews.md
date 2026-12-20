@@ -35,6 +35,20 @@ can enter even if it was never modified again. Older backdated additions belong
 in a historical review. Use periodic `sync --full` to check cached records that
 fall outside the server filter, including moved or deleted transactions.
 
+Rolling sync also checks up to 40 aging pending IDs per incremental run, at most
+once per ID per UTC day. Checks start at 14 days for ordinary bank and scheduled
+pending entries. A failed ID lookup (HTTP 400 or 404) leaves the record in
+`missing` until it can be verified. A successful read resets the absence check.
+
+After misses on two different UTC dates, sync checks the register from the oldest
+candidate date and verifies a known cleared ID. This extra register read can
+increase sync time. Its unrelated rows stay out of the review. If the pending
+ID is still absent, sync archives the evidence under `retired/` before removing
+the local copy and its automatic flags. The `pending_retired` count reports how
+many were archived this run. Explicit decisions, linked transfers, splits,
+offsets, investments and verified outcomes are protected. No replacement is
+inferred and nothing changes in Simplifi. Fixed reviews retain missing records.
+
 If a previous delta imported older history, run
 `simplifi-review compact --trim-rolling --review .local/transaction-review-rolling`.
 This optional local repair verifies an encrypted backup before trimming unchanged

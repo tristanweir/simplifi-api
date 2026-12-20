@@ -13,6 +13,7 @@ import requests
 
 from simplifi.auth import AuthSession
 from simplifi.constants import BASE_URL, DEFAULT_PAGE_LIMIT
+from simplifi.errors import SimplifiHTTPError
 from simplifi.http import HttpClient
 from simplifi.resources import Resources
 from simplifi.secure_session import SecureSession
@@ -34,11 +35,20 @@ def read_snapshot(client, params):
     return [job(client) for job in jobs]
 
 
-def read_transactions(client, ids):
-    """Ordered reads with a serial fallback for other client implementations."""
+def read_transactions(client, ids, *, allow_missing=False):
+    """Ordered reads. Only sync may opt into per-ID missing responses."""
+
+    def read(api, tid):
+        try:
+            return api.transaction(tid)
+        except SimplifiHTTPError as error:
+            if allow_missing and error.status_code in {400, 404}:
+                return error
+            raise
+
     if type(client) is Client and client._parallel_reads and len(ids) > 1:
-        return client._parallel([lambda api, tid=tid: api.transaction(tid) for tid in ids])
-    return [client.transaction(tid) for tid in ids]
+        return client._parallel([lambda api, tid=tid: read(api, tid) for tid in ids])
+    return [read(client, tid) for tid in ids]
 
 
 class Client:

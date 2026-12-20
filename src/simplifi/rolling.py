@@ -6,6 +6,8 @@ from pathlib import Path
 from uuid import uuid4
 
 from simplifi.errors import SimplifiError
+from simplifi.reconciliation import investment_activity
+from simplifi.review_management import REFRESH_NOTE
 from simplifi.review_models import Review, Snapshot
 from simplifi.review_preferences import ReviewPreferences, normalize, preferences_for
 from simplifi.reviews import (
@@ -17,6 +19,47 @@ from simplifi.reviews import (
 )
 from simplifi.transaction_rules import digest, load_encrypted, save_encrypted
 from simplifi.views.classify import transaction_date, transaction_payee
+
+_PENDING_SOURCES = {
+    "QCS_REFRESH_BANK_PENDING",
+    "USER_OWNED_BANK_PENDING",
+    "SCHEDULED_TRANSACTION_PENDING",
+}
+
+
+def bank_pending(row):
+    return row.get("state") == "PENDING" and row.get("source") in _PENDING_SOURCES
+
+
+def pending_candidates(review):
+    """Only disposable pending copies, never posted records or user decisions."""
+    accounts = {str(a["id"]): a for a in review.current.accounts}
+    eligible = {
+        str(t["id"])
+        for t in review.current.transactions
+        if bank_pending(t)
+        and ordinary(t)
+        and not t.get("splits")
+        and not investment_activity(t, accounts)
+        and transaction_date(t)
+    }
+    if not eligible:
+        return eligible
+    protected = set(review.replacements) | set(review.replacements.values())
+    protected.update(execution_outcomes(review))
+    protected.update(review.context["rolling"]["reviewed_ids"])
+    protected.update(i.get("transaction_id") for i in review.context.get("import_issues", []))
+    protected.update(
+        o[k]
+        for o in review.context.get("reimbursement_offsets", [])
+        for k in ("credit_id", "expense_id")
+    )
+    protected.update(str((t.get("transfer") or {}).get("id")) for t in review.current.transactions)
+    for d in review.decisions:
+        if d.action != "unresolved" or d.note != REFRESH_NOTE:
+            protected.update(d.transaction_ids)
+        protected.update(d.offsets.values())
+    return eligible - protected
 
 
 def window_start(day, days=None):
@@ -203,7 +246,11 @@ def start_rolling(directory, sources, *, days=None):
                 keep.add(tid)
             elif day > end.isoformat() and not t.get("isDeleted"):
                 rolling["next_due"] = min(rolling.get("next_due", day), day)
-        keep.update(tid for tid, t in rows.items() if t.get("source") == "QCS_REFRESH_BANK_PENDING")
+        keep.update(
+            tid
+            for tid, t in rows.items()
+            if bank_pending(t) or t.get("source") == "QCS_REFRESH_BANK_PENDING"
+        )
         keep.update(i["transaction_id"] for i in review.context.get("sync_issues", []))
         keep.update(i.get("transaction_id") for i in review.context.get("import_issues", []))
         for offset in review.context.get("reimbursement_offsets", []):
@@ -313,7 +360,7 @@ def start_rolling(directory, sources, *, days=None):
     return review_summary(active)
 
 
-def advance(review, directory, start, end, selected):
+def advance(review, directory, start, end, selected, *, retired_pending=frozenset()):
     """Retire only closed rows. Preserve a complete encrypted recovery point first."""
     rolling = review.context["rolling"]
     if rolling["version"] != 1:
@@ -330,9 +377,11 @@ def advance(review, directory, start, end, selected):
     for d in review.decisions:
         keep.update(d.offsets.values())
     for t in review.current.transactions:
-        if (transaction_date(t) or "") >= start.isoformat() or t.get(
-            "source"
-        ) == "QCS_REFRESH_BANK_PENDING":
+        if (
+            (transaction_date(t) or "") >= start.isoformat()
+            or bank_pending(t)
+            or t.get("source") == "QCS_REFRESH_BANK_PENDING"
+        ):
             keep.add(str(t["id"]))
     # A linked counterpart can legitimately be older than the rolling window.
     pairs = [
@@ -352,6 +401,7 @@ def advance(review, directory, start, end, selected):
                 keep.update(members)
         if len(keep) == count:
             break
+    keep.difference_update(retired_pending)
     rows = [t for t in review.current.transactions if str(t["id"]) in keep]
     if len(rows) == len(review.current.transactions):
         return
@@ -362,6 +412,27 @@ def advance(review, directory, start, end, selected):
         save_encrypted(archive, wire)
     if digest(load_encrypted(archive)) != key:
         raise SimplifiError("Retirement archive verification failed")
+    if retired_pending:
+        review.context["sync_issues"] = [
+            i for i in review.context["sync_issues"] if i["transaction_id"] not in retired_pending
+        ]
+        review.context.setdefault("pending_retirements", []).append(
+            {
+                "archive_digest": key,
+                "recorded_at": review.current.downloaded_at,
+                "count": len(retired_pending),
+                "reason": "Repeated failed exact reads and register absence with positive control.",
+            }
+        )
+        # A refresh can create one automatic note for multiple missing rows.
+        for d in review.decisions:
+            if retired_pending.intersection(d.transaction_ids):
+                if d.action != "unresolved" or d.note != REFRESH_NOTE:
+                    raise SimplifiError("Pending retirement would discard a decision")
+                d.transaction_ids[:] = [
+                    tid for tid in d.transaction_ids if tid not in retired_pending
+                ]
+        review.decisions[:] = [d for d in review.decisions if d.transaction_ids]
     review.current.transactions[:] = rows
     for old, new in list(review.replacements.items()):
         if new in keep:
@@ -374,6 +445,10 @@ def advance(review, directory, start, end, selected):
     rolling["number_floor"] = max([rolling["number_floor"]] + [f.number for f in review.findings])
     for f in review.findings:
         f.transaction_ids[:] = [tid for tid in f.transaction_ids if tid in keep]
+        if retired_pending and "reference_transaction_ids" in f.evidence:
+            f.evidence["reference_transaction_ids"] = [
+                tid for tid in f.evidence["reference_transaction_ids"] if tid not in retired_pending
+            ]
     review.findings[:] = [f for f in review.findings if f.transaction_ids]
     review.decisions[:] = [d for d in review.decisions if set(d.transaction_ids) <= keep]
     # Only active evidence and the latest outcome of each retained row are needed.

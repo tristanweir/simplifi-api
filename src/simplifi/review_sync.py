@@ -1,10 +1,10 @@
 """Read-only sync and offline reanalysis of existing encrypted reviews."""
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import InvalidOperation
 from pathlib import Path
 
-from simplifi.client import read_snapshot
+from simplifi.client import read_snapshot, read_transactions
 from simplifi.errors import SimplifiError, SimplifiHTTPError
 from simplifi.journal_store import JournalStore
 from simplifi.reconciliation import amount
@@ -19,7 +19,7 @@ from simplifi.reviews import (
     replace_encrypted,
     review_summary,
 )
-from simplifi.rolling import advance, window_start
+from simplifi.rolling import advance, bank_pending, pending_candidates, window_start
 from simplifi.views.classify import transaction_date
 
 
@@ -116,6 +116,112 @@ def set_review_preferences(directory, value):
     return {"saved": True, "live_changes": False, "reanalyze_required": True}
 
 
+def _check_absent(client, review, observed, cached, results, issues, *, full, end):
+    """Full audits check every absent ID. Deltas only probe aging pending copies."""
+    policy = review.context.get("rolling")
+    candidates = pending_candidates(review) if policy else set()
+    eligible = {
+        k
+        for k in candidates
+        if end - date.fromisoformat(transaction_date(cached[k])) >= timedelta(days=14)
+    }
+    missing = {tid for tid in cached.keys() - observed.keys() if not cached[tid].get("isDeleted")}
+    today = end.isoformat()
+    checked = {
+        k: v
+        for k, v in (policy or {}).get("pending_checked", {}).items()
+        if k in eligible and k in missing
+    }
+    if full:
+        targets = sorted(missing)
+    else:
+        # Bound daily work and give the least recently checked IDs priority.
+        targets = sorted(
+            (
+                k
+                for k in missing & eligible
+                if checked.get(k) != today and not issues.get(k, {}).get("keep_pending")
+            ),
+            key=lambda k: (checked.get(k, ""), k),
+        )[:40]
+    repeated = set()
+    if not targets:
+        return checked, repeated
+    for tid, row in zip(
+        targets, read_transactions(client, targets, allow_missing=True), strict=True
+    ):
+        if tid in eligible:
+            checked[tid] = today
+        if isinstance(row, SimplifiHTTPError):
+            issue = issues.setdefault(
+                tid,
+                {
+                    "transaction_id": tid,
+                    "reason": (
+                        "Pending record unavailable by ID; awaiting register verification"
+                        if tid in eligible
+                        else "Record missing from snapshot and exact lookup; investigate without guessing replacement"
+                    ),
+                },
+            )
+            if policy and bank_pending(cached[tid]):
+                if tid not in candidates:
+                    # A full refresh can invalidate an explicit disposition. Do not
+                    # let that turn a protected item into a disposable one later.
+                    issue["keep_pending"] = True
+                elif (
+                    tid in eligible
+                    and not issue.get("keep_pending")
+                    and issue.setdefault("pending_since", today) < today
+                ):
+                    repeated.add(tid)
+            continue
+        if str(row.get("id")) != tid:
+            raise SimplifiError("Sync lookup returned a different ID")
+        _validate_transaction(row)
+        results[tid] = row
+        issues.pop(tid, None)
+    return checked, repeated
+
+
+def _confirm_absence(client, repeated, cached, observed, params, results, issues):
+    """Corroborate exact misses without feeding an expanded register into sync."""
+    floor = min(transaction_date(cached[k]) for k in repeated)
+    register = observed
+    if "modified_after" in params or params["date_on_after"] > floor:
+        rows = client.transactions(date_on_after=floor)
+        register = {str(t["id"]): t for t in rows}
+        if len(register) != len(rows):
+            raise SimplifiError("Duplicate IDs in pending verification")
+    for tid in repeated & register.keys():
+        _validate_transaction(register[tid])
+        results[tid] = register[tid]
+        issues.pop(tid, None)
+    absent = repeated - register.keys()
+    if not absent:
+        return set()
+    # HTTP 400 alone can indicate a broken endpoint. Verify a known posted ID.
+    control = next(
+        (
+            k
+            for k, t in register.items()
+            if k in cached and t.get("state") == "CLEARED" and not t.get("isDeleted")
+        ),
+        None,
+    )
+    if not control:
+        return set()
+    row = read_transactions(client, [control], allow_missing=True)[0]
+    if isinstance(row, SimplifiHTTPError) or row.get("isDeleted"):
+        return set()
+    if str(row.get("id")) != control:
+        raise SimplifiError("Pending verification returned a different ID")
+    _validate_transaction(row)
+    if row.get("state") != "CLEARED" or row.get("accountId") != register[control].get("accountId"):
+        return set()
+    return absent
+
+
 def sync_review(client, directory, *, modified_after=None, full=False, days=None, calendar=False):
     if calendar and days is not None:
         raise SimplifiError("Choose days or calendar lookback, not both")
@@ -205,29 +311,18 @@ def sync_review(client, directory, *, modified_after=None, full=False, days=None
                     outside += 1
                     if day > last and (next_due is None or day < next_due):
                         next_due = day
-        issues = {i["transaction_id"]: i for i in review.context.get("sync_issues", [])}
+        issues = {i["transaction_id"]: i.copy() for i in review.context.get("sync_issues", [])}
         for tid, row in observed.items():
             if tid in cached or tid in added or row.get("isDeleted"):
                 issues.pop(tid, None)
-        if modified_after is None:
-            # An absent list row is not proof of deletion or a replacement ID.
-            for tid in sorted(cached.keys() - observed.keys()):
-                if cached[tid].get("isDeleted"):
-                    continue
-                try:
-                    t = client.transaction(tid)
-                    if str(t.get("id")) != tid:
-                        raise SimplifiError("Sync lookup returned a different ID")
-                    _validate_transaction(t)
-                    results[tid] = t
-                    issues.pop(tid, None)
-                except SimplifiHTTPError as error:
-                    if error.status_code not in {400, 404}:
-                        raise
-                    issues[tid] = {
-                        "transaction_id": tid,
-                        "reason": "Record missing from snapshot and exact lookup; investigate without guessing replacement",
-                    }
+        checked, repeated = _check_absent(
+            client, review, observed, cached, results, issues, full=modified_after is None, end=end
+        )
+        retired = (
+            _confirm_absence(client, repeated, cached, observed, params, results, issues)
+            if repeated
+            else set()
+        )
         newly_missing = issues.keys()
         if rolling is not None:
             newly_missing = newly_missing - {
@@ -284,7 +379,14 @@ def sync_review(client, directory, *, modified_after=None, full=False, days=None
                 if review.current.end.isoformat() < (transaction_date(t) or "") <= end.isoformat()
             }
             candidates = (set(added) | set(changed) | due) - issues.keys()
-            advance(updated, directory, start, end, candidates)
+            # A new counterpart or another refreshed record may now protect a pending row.
+            if retired:
+                retired.intersection_update(pending_candidates(updated))
+            policy = updated.context["rolling"]
+            policy["pending_checked"] = {
+                tid: day for tid, day in checked.items() if tid not in retired
+            }
+            advance(updated, directory, start, end, candidates, retired_pending=retired)
             in_window = {
                 str(t["id"])
                 for t in updated.current.transactions
@@ -304,6 +406,7 @@ def sync_review(client, directory, *, modified_after=None, full=False, days=None
             {
                 "analyzed_candidates": len(selected),
                 "received": len(rows),
+                "pending_retired": len(retired),
                 "ignored_outside_window": outside,
                 "date_backfill": bool(modified_after and "modified_after" not in params),
             }
@@ -312,7 +415,7 @@ def sync_review(client, directory, *, modified_after=None, full=False, days=None
         ),
         "added": len(added),
         "changed": len(changed),
-        "missing": len(issues),
+        "missing": len(updated.context["sync_issues"]),
         "delta": "modified_after" in params,
         "summary": review_summary(updated),
         "live_changes": False,

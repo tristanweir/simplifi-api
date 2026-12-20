@@ -6,10 +6,10 @@ from unittest.mock import Mock
 
 import pytest
 
-from simplifi.errors import SimplifiError
+from simplifi.errors import SimplifiError, SimplifiHTTPError
 from simplifi.review_cli import main
 from simplifi.review_compaction import compact_review
-from simplifi.review_management import confirm_records, unresolved_findings
+from simplifi.review_management import confirm_records, refresh_transactions, unresolved_findings
 from simplifi.review_models import Decision, Finding, Review, Snapshot
 from simplifi.review_sync import sync_review
 from simplifi.reviews import create_review, load_review, replace_encrypted
@@ -145,6 +145,167 @@ def test_reject_mixed_or_overlapping_sources(tmp_path):
         with pytest.raises(SimplifiError):
             start_rolling(tmp_path / "out", [tmp_path / "a", tmp_path / second])
     assert not (tmp_path / "out").exists()
+
+
+def _seed_pending(directory, *pending):
+    review = load_review(directory)
+    review.current.transactions.extend(pending)
+    review.context["added_originals"].update({t["id"]: t.copy() for t in pending})
+    review.findings[0].transaction_ids.extend(t["id"] for t in pending)
+    replace_encrypted(directory / "review.dpapi", review.to_wire())
+
+
+def _pending(tid="stale", **overrides):
+    values = {"state": "PENDING", "source": "QCS_REFRESH_BANK_PENDING", **overrides}
+    return row(tid, "2026-01-01", **values)
+
+
+def _day_two(monkeypatch):
+    monkeypatch.setattr("simplifi.review_sync.now", lambda: "2026-01-16T00:00:00+00:00")
+
+
+@pytest.mark.parametrize("status", [400, 404])
+def test_retire_only_after_independent_pending_checks(active, monkeypatch, status):
+    directory, client = active
+    _seed_pending(directory, _pending(), _pending("other", source="USER_OWNED_BANK_PENDING"))
+    posted = row("recent2025", "2025-12-12", state="CLEARED")
+    client.transaction.side_effect = SimplifiHTTPError(status, "", "")
+    first = sync_review(client, directory)
+    assert first["missing"] == 2 and first["pending_retired"] == 0
+    assert sync_review(client, directory)["pending_retired"] == 0
+    assert client.transaction.call_count == 2
+    client.transactions.assert_called_with(
+        date_on_after="2025-12-01", modified_after="2026-01-15T00:00:00+00:00"
+    )
+    _day_two(monkeypatch)
+    # One pending row is back in the register despite the exact lookup failure.
+    client.transactions.side_effect = [
+        [],
+        [posted, _pending("other", source="USER_OWNED_BANK_PENDING"), row("outside", "2024-01-01")],
+    ]
+    client.transaction.side_effect = [
+        SimplifiHTTPError(status, "", ""),
+        SimplifiHTTPError(status, "", ""),
+        posted,
+    ]
+    result = sync_review(client, directory)
+    assert result["pending_retired"] == 1 and result["missing"] == 0
+    client.transactions.assert_called_with(date_on_after="2026-01-01")
+    review = load_review(directory)
+    assert {t["id"] for t in review.current.transactions} == {"other", "recent2025", "open2025"}
+    assert "stale" not in review.context["added_originals"]
+    assert review.findings[0].transaction_ids == ["open2025", "other"]
+    assert [d.transaction_ids for d in review.decisions] == [["open2025"], ["other"]]
+    key = review.context["pending_retirements"][0]["archive_digest"]
+    backup = load_encrypted(directory / "retired" / (key[:16] + ".dpapi"))
+    assert digest(backup) == key and "stale" in backup["context"]["added_originals"]
+    client.transactions.side_effect = None
+    client.transaction.reset_mock()
+    assert sync_review(client, directory)["pending_retired"] == 0
+    client.transaction.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["no-control", "unreadable", "wrong-id", "server", "archive"])
+def test_pending_cleanup_fails_closed(active, monkeypatch, failure):
+    directory, client = active
+    _seed_pending(directory, _pending(source="SCHEDULED_TRANSACTION_PENDING"))
+    miss = SimplifiHTTPError(400, "", "")
+    client.transaction.side_effect = miss
+    sync_review(client, directory)
+    before = (directory / "review.dpapi").read_bytes()
+    _day_two(monkeypatch)
+    posted = row("recent2025", "2025-12-12", state="CLEARED")
+    client.transactions.side_effect = [[], [] if failure == "no-control" else [posted]]
+    client.transaction.side_effect = [
+        miss,
+        {
+            "unreadable": miss,
+            "wrong-id": row("wrong", "2026-01-01"),
+            "server": SimplifiHTTPError(503, "", ""),
+        }.get(failure, posted),
+    ]
+    if failure in ("no-control", "unreadable"):
+        assert sync_review(client, directory)["missing"] == 1
+        assert "stale" in load_review(directory).context["added_originals"]
+    else:
+        if failure == "archive":
+            monkeypatch.setattr("simplifi.rolling.load_encrypted", lambda path: {})
+        with pytest.raises(SimplifiError):
+            sync_review(client, directory)
+        assert (directory / "review.dpapi").read_bytes() == before
+
+
+def test_pending_refresh_and_protections(active, monkeypatch):
+    directory, client = active
+    _seed_pending(
+        directory,
+        _pending(),
+        _pending("young", postedOn="2026-01-03"),
+        _pending("cleared", state="CLEARED"),
+        _pending("unknown", source="SCHEDULED_TRANSACTION"),
+        _pending("linked", transfer={"id": "linked-peer"}),
+        _pending("split", split=[{}]),
+        _pending("invest", investmentTxnType="BUY"),
+        _pending("hold"),
+        _pending("offset"),
+        _pending("confirmed"),
+    )
+    review = load_review(directory)
+    review.decisions[0].transaction_ids.append("hold")
+    review.context["reimbursement_offsets"] = [{"credit_id": "offset", "expense_id": "recent2025"}]
+    review.history.append({"kind": "execution", "outcomes": {"confirmed": "changed"}})
+    replace_encrypted(directory / "review.dpapi", review.to_wire())
+    client.transaction.side_effect = SimplifiHTTPError(404, "", "")
+    assert sync_review(client, directory)["missing"] == 1
+    client.transaction.assert_called_once_with("stale")
+    _day_two(monkeypatch)
+    client.transaction.side_effect = None
+    client.transaction.return_value = _pending(state="CLEARED")
+    result = sync_review(client, directory)
+    assert result["pending_retired"] == result["missing"] == 0
+    assert result["changed"] == 1
+    assert (
+        next(t for t in load_review(directory).current.transactions if t["id"] == "stale")["state"]
+        == "CLEARED"
+    )
+
+
+def test_exact_refresh_resets_pending_absence(active, monkeypatch):
+    directory, client = active
+    _seed_pending(directory, _pending())
+    miss = SimplifiHTTPError(404, "", "")
+    client.transaction.side_effect = [miss, _pending(), miss]
+    sync_review(client, directory)
+    refresh_transactions(client, directory, ["stale"])
+    assert not load_review(directory).context["sync_issues"]
+    _day_two(monkeypatch)
+    client.transactions.reset_mock()
+    assert sync_review(client, directory)["pending_retired"] == 0
+    assert client.transactions.call_count == 1
+    assert load_review(directory).context["sync_issues"][0]["pending_since"] == "2026-01-16"
+
+
+def test_pending_batch_limit_and_full_audit(active, monkeypatch):
+    directory, client = active
+    _seed_pending(directory, *(_pending(str(i)) for i in range(41)))
+    client.transaction.side_effect = SimplifiHTTPError(404, "", "")
+    assert sync_review(client, directory)["missing"] == 40
+    assert sync_review(client, directory)["missing"] == 41
+    assert client.transaction.call_count == 41
+    _day_two(monkeypatch)
+    posted = row("recent2025", "2025-12-12", state="CLEARED")
+    client.transactions.return_value = [posted, row("open2025", "2025-02-12", "new")]
+
+    def lookup(tid):
+        if tid == "recent2025":
+            return posted
+        raise SimplifiHTTPError(404, "", "")
+
+    client.transaction.side_effect = lookup
+    client.transactions.reset_mock()
+    result = sync_review(client, directory, full=True)
+    assert result["pending_retired"] == 41 and result["missing"] == 0
+    client.transactions.assert_called_once_with(date_on_after="2025-12-01")
 
 
 def test_delta_only_analyzes_changed_and_new(active, monkeypatch):

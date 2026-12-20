@@ -93,8 +93,9 @@ missing from the list. Fixed reviews read modifications across dates to catch
 moves and tombstones. Rolling reviews also send the window start and check
 the effective date locally. A missing row in a delta proves nothing about
 deletion. Periodically use full sync to check cached rows that moved outside
-the window. A missing exact lookup becomes a blocked evidence gap,
-with its last-known data retained. Sync never guesses replacement IDs.
+the window. A missing exact lookup becomes a blocked evidence gap. Rolling
+reviews can [archive stale pending entries](transaction-reviews.md#rolling-reviews)
+after repeated checks. Sync never guesses replacement IDs.
 
 The immutable original snapshot remains intact. New records retain separate
 first-seen evidence; history stores changed records rather than repeating the whole
