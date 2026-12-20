@@ -37,6 +37,7 @@ from simplifi.reviews import (
     review_task,
 )
 from simplifi.rolling import start_rolling
+from simplifi.transaction_audit import audit_transactions
 from simplifi.transaction_plans import (
     execute_transaction_plan,
     import_transaction_receipt,
@@ -76,6 +77,12 @@ def main(argv=None):
         help="Back up and retire untracked historical rows from older rolling deltas",
     )
     commands.add_parser("inventory", parents=[review_args])
+    audit = commands.add_parser(
+        "audit",
+        parents=[review_args],
+        help="Check cached payments and transaction integrity offline",
+    )
+    audit.add_argument("--days", type=int, default=7)
     reconcile = commands.add_parser("reconcile", parents=[review_args])
     reconcile.add_argument("--transaction-id", required=True)
     reconcile.add_argument("--days", type=int, default=7)
@@ -202,6 +209,8 @@ def _run(args, parser):
             result = inspect_transaction_plan(args.plan)
         elif args.command == "status":
             result = transaction_plan_status(args.journal)
+        elif args.command == "audit":
+            result = audit_transactions(load_review(args.review), days=args.days)
         elif args.command == "reconcile":
             result = reconcile_transaction(
                 load_review(args.review),

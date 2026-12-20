@@ -22,6 +22,7 @@ from simplifi.reviews import (
     review_summary,
 )
 from simplifi.rolling import advance, bank_pending, pending_candidates, seed_history, window_start
+from simplifi.transaction_audit import audit_transactions
 from simplifi.views.classify import transaction_date
 
 
@@ -394,6 +395,7 @@ def sync_review(
         )
         updated = Review.model_validate(wire)
         selected = None
+        due = set()
         if rolling is not None:
             due = {
                 tid
@@ -423,6 +425,11 @@ def sync_review(
         else:
             updated = Review.model_validate(vars(updated))
         details = review_report(updated, client, added, changed, due) if report else {}
+        details["audit"] = audit_transactions(
+            updated,
+            previous=cached,
+            selected=set(added) | changed | set(newly_missing) | due,
+        )
         replace_encrypted(Path(directory) / "review.dpapi", updated.to_wire())
     return {
         **details,

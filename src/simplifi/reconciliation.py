@@ -37,6 +37,41 @@ def investment_activity(transaction, accounts):
     )
 
 
+def currency_of(row, accounts):
+    account = accounts.get(str(row.get("accountId")), {})
+    return (
+        account.get("currency")
+        or account.get("currencyCode")
+        or (row.get("cpData") or {}).get("currency")
+    )
+
+
+def payment_targets(row, preferences):
+    """Only a configured bank and original statement can identify a funding channel."""
+    bank = str(row.get("accountId"))
+    cp = row.get("cpData") or {}
+    statement = normalize(" ".join(str(cp.get(k) or "") for k in ("payee", "memo")))
+    return {
+        c.payment_account_id
+        for c in preferences.payment_channels
+        if bank in c.bank_account_ids and normalize(c.statement_contains) in statement
+    }
+
+
+def ownership(first, second, preferences):
+    a, b = (preferences.account_owners.get(key) for key in (first, second))
+    if not a or not b:
+        return "unverified"
+    return "same" if normalize(a) == normalize(b) else "different"
+
+
+def points_to(row, other):
+    return str((row.get("transfer") or {}).get("id")) == str(other["id"]) and row.get("coa") == {
+        "type": "ACCOUNT",
+        "id": other.get("accountId"),
+    }
+
+
 def reconcile_transaction(review, transaction_id, *, days=7, max_hops=4, max_paths=50):
     if type(days) is not int or not 0 <= days <= 366:
         raise SimplifiError("Date window must be between 0 and 366 days")
@@ -49,7 +84,12 @@ def reconcile_transaction(review, transaction_id, *, days=7, max_hops=4, max_pat
         raise SimplifiError("Invalid trail limits")
     preferences = preferences_for(review)
     accounts = {str(a["id"]): a for a in review.current.accounts}
-    rows = {str(t["id"]): t for t in review.current.transactions if not t.get("isDeleted")}
+    missing = {i["transaction_id"] for i in review.context.get("sync_issues", [])}
+    rows = {
+        str(t["id"]): t
+        for t in review.current.transactions
+        if not t.get("isDeleted") and str(t["id"]) not in missing
+    }
     tid = review.replacements.get(transaction_id, transaction_id)
     if tid not in rows:
         raise SimplifiError("Select an existing review transaction")
@@ -75,6 +115,7 @@ def reconcile_transaction(review, transaction_id, *, days=7, max_hops=4, max_pat
             selected[key], dates[key], amounts[key] = row, day, value
     edges = []
     ordered = sorted(selected.items())
+    targets = {key: payment_targets(row, preferences) for key, row in ordered}
     for aid, a in ordered:
         for bid, b in ordered:
             if aid == bid:
@@ -83,23 +124,20 @@ def reconcile_transaction(review, transaction_id, *, days=7, max_hops=4, max_pat
                 continue
             delta = (dates[bid] - dates[aid]).days
             same_account = a.get("accountId") == b.get("accountId")
-            ac = accounts.get(str(a.get("accountId")), {})
-            bc = accounts.get(str(b.get("accountId")), {})
-            ca, cb = (
-                ac.get("currency") or ac.get("currencyCode"),
-                bc.get("currency") or bc.get("currencyCode"),
-            )
+            ca, cb = currency_of(a, accounts), currency_of(b, accounts)
             if ca and cb and ca != cb:
                 continue
             currency = "verified_equal" if ca and cb else "unverified"
             reciprocal = (
                 not same_account
                 and amounts[aid] < 0 < amounts[bid]
-                and (a.get("transfer") or {}).get("id") == bid
-                and (b.get("transfer") or {}).get("id") == aid
-                and a.get("coa") == {"type": "ACCOUNT", "id": b.get("accountId")}
-                and b.get("coa") == {"type": "ACCOUNT", "id": a.get("accountId")}
+                and points_to(a, b)
+                and points_to(b, a)
             )
+            first, second = str(a["accountId"]), str(b["accountId"])
+            channel = second in targets[aid] or first in targets[bid]
+            if channel and ownership(first, second, preferences) == "different" and not reciprocal:
+                continue
             kind, direction = None, None
             if amounts[aid] < 0 < amounts[bid] and not same_account:
                 kind = "linked_transfer" if reciprocal else "possible_transfer"
@@ -112,14 +150,8 @@ def reconcile_transaction(review, transaction_id, *, days=7, max_hops=4, max_pat
                 )
                 direction = (aid, bid)
             elif amounts[aid] == amounts[bid] and amounts[aid] < 0 and not same_account:
-                statement = normalize(
-                    " ".join(str((a.get("cpData") or {}).get(k) or "") for k in ("payee", "memo"))
-                )
-                if any(
-                    str(a.get("accountId")) in c.bank_account_ids
-                    and str(b.get("accountId")) == c.payment_account_id
-                    and normalize(c.statement_contains) in statement
-                    for c in preferences.payment_channels
+                if second in targets[aid] and not (
+                    investment_activity(a, accounts) or investment_activity(b, accounts)
                 ):
                     kind, direction = "bank_funded_payment", (aid, bid)
             if kind:

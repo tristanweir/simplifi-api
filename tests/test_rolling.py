@@ -712,6 +712,32 @@ def test_combined_cli_shows_deduplicated_advice_and_timings(active, monkeypatch,
     )
 
 
+def test_audit_compares_each_delta_with_immediate_prior_cache(active):
+    directory, client = active
+    client.transactions.return_value = [
+        row("new", "2026-01-04", state="PENDING"),
+        row("posted", "2026-01-06", amount=-12),
+    ]
+    assert not sync_review(client, directory, report=True)["audit"]["findings"]
+    client.transactions.return_value = [row("new", "2026-01-06", state="CLEARED", amount=-12)]
+    result = sync_review(client, directory, report=True)
+    assert result["delta"] and result["audit"]["scope"] == "changes"
+    transition, duplicate = result["audit"]["findings"]
+    assert transition["kind"] == "pending_to_posted" and transition["amount_changed"]
+    assert duplicate["kind"] == "possible_duplicate"
+    assert duplicate["transaction_ids"] == ["new", "posted"]
+    client.transactions.return_value = [row("new", "2026-01-06", state="CLEARED", amount=-11)]
+    (changed,) = sync_review(client, directory)["audit"]["findings"]
+    assert changed["kind"] == "amount_changed" and changed["previous_amount"] == "-12"
+    client.transactions.return_value = []
+    assert not sync_review(client, directory, report=True)["audit"]["findings"]
+    client.transaction.assert_not_called()
+    assert client.transactions.call_count == 4
+    assert not any(
+        call[0].startswith(("write", "update", "create")) for call in client.method_calls
+    )
+
+
 def _rule(account="bank", target="old", operator="CONTAINS"):
     return {
         "id": "test",

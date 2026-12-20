@@ -270,6 +270,9 @@ def test_missing_record_is_blocked_without_guessing_replacement(setup):
     result = sync_review(client, directory)
     r = load_review(directory)
     assert result["missing"] == 1 and review_summary(r)["blocked"] == 1
+    assert result["audit"]["findings"] == [
+        {"kind": "missing_transaction", "transaction_ids": ["t1"]}
+    ]
     assert not r.replacements and review_summary(r)["confirmed"] == 0
     assert any(t["id"] == "t1" for t in r.current.transactions)
     assert show_finding(directory, number)["transactions"][0]["issues"]

@@ -7,6 +7,46 @@ All identifiers below are synthetic. Store private inputs and outputs under
 ignored `.local/`. CLI output contains readable financial information; do not
 redirect it into tracked files.
 
+## Check payments and transaction integrity
+
+```powershell
+simplifi-review audit --review .local/review --days 7
+```
+
+`audit` reads the encrypted cache offline. It compares current values with
+first-seen evidence. Both `sync` and the combined `review` return an `audit`
+section for new, changed, newly missing or newly due records, including matches
+against unchanged rows. They compare with the immediately preceding cache and
+make no additional network requests for these checks. The seven-day matching
+window is independent of the rolling lookback. Use the offline command to
+recheck the whole cache after configuring payment channels.
+
+* Configure `payment_channels` and `account_owners` as shown below. With zero
+  channels, only integrity checks run. Matching requires the bank's original
+  statement payee or memo, configured accounts, exact decimal amounts and
+  nearby dates. Different known owners or currencies cannot match. Pending
+  records, unknown owners and unknown currencies carry warnings. Multiple
+  candidates in either direction remain ambiguous.
+* Two debits can represent one bank-funded purchase. Check `reports` and
+  `spending_plan` independently. The expected transaction flags are
+  `wallet_only` for a purchase and `both_excluded` for an internal transfer.
+  Account defaults are shown separately. Review intentional exceptions before
+  acting. Opposite signs alone cannot verify a transfer. A wallet purchase
+  without a bank reference could have used an existing app balance.
+* Possible duplicates share an account and source ID, or the same account,
+  date, signed amount, currency and normalized descriptor. Genuine repeat
+  purchases can look identical. Pending-to-posted evidence distinguishes an
+  unchanged ID, a provider reference and a weaker date/amount/descriptor match.
+  A changed authorization amount can be legitimate.
+* The audit distinguishes explicit deletions, failed exact lookups, gaps in
+  local evidence and transfer counterparts outside the cache. A delta omitting
+  a record proves nothing. Periodically run `sync --full` to check cached IDs.
+  Compare amount warnings with the original bank ledger.
+
+Look up each finding's IDs in the output's `transactions` map. Findings are
+advisory. They never modify amounts, exclusions, transfer links, decisions,
+replacement IDs or the existing stale-pending retirement policy.
+
 ## Follow cached account trails
 
 ```powershell
